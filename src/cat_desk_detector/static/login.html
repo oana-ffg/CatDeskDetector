@@ -1,0 +1,162 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CatDeskDetector — Sign In</title>
+  <style>
+    :root {
+      --bg: #0f1117;
+      --panel: #171b24;
+      --border: #2c3447;
+      --text: #e6eaf2;
+      --muted: #9aa4b8;
+      --blue: #3b82f6;
+      --red: #ef4444;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 20px;
+    }
+    .card {
+      width: 100%;
+      max-width: 380px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 24px;
+    }
+    h1 { margin: 0 0 6px; font-size: 1.25rem; }
+    p { margin: 0 0 18px; color: var(--muted); font-size: 0.9rem; }
+    label { display: block; margin-bottom: 12px; font-size: 0.85rem; color: var(--muted); }
+    input {
+      width: 100%;
+      margin-top: 6px;
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      color: var(--text);
+      font-size: 1rem;
+    }
+    button {
+      width: 100%;
+      margin-top: 8px;
+      padding: 10px 14px;
+      border-radius: 8px;
+      border: none;
+      background: var(--blue);
+      color: #fff;
+      font-size: 0.95rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .err {
+      margin-top: 12px;
+      padding: 8px 10px;
+      border-radius: 6px;
+      background: rgba(239, 68, 68, 0.16);
+      border: 1px solid var(--red);
+      color: #fecaca;
+      font-size: 0.85rem;
+      display: none;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1 id="title">CatDeskDetector</h1>
+    <p id="subtitle">Loading…</p>
+    <form id="authForm" onsubmit="submitForm(event)">
+      <input type="text" name="username" value="admin" autocomplete="username" style="display:none" />
+      <label>Password
+        <input type="password" id="pw" autocomplete="current-password" required minlength="8" autofocus />
+      </label>
+      <label id="confirmWrap" style="display:none">Confirm password
+        <input type="password" id="pw2" autocomplete="new-password" minlength="8" />
+      </label>
+      <button type="submit" id="submitBtn" disabled>Loading…</button>
+    </form>
+    <div id="errBox" class="err"></div>
+  </div>
+
+  <script>
+    let mode = "login";
+
+    function showErr(msg) {
+      const el = document.getElementById("errBox");
+      el.textContent = msg;
+      el.style.display = msg ? "block" : "none";
+    }
+
+    async function init() {
+      const btn = document.getElementById("submitBtn");
+      try {
+        const res = await fetch("/api/auth/status");
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        const st = await res.json();
+        if (st.authenticated) {
+          window.location.replace("/");
+          return;
+        }
+        if (!st.configured) {
+          mode = "setup";
+          document.getElementById("title").textContent = "Set CatDeskDetector Password";
+          document.getElementById("subtitle").textContent = "First-time setup. Stored hashed in Windows Credential Manager.";
+          document.getElementById("pw").setAttribute("autocomplete", "new-password");
+          document.getElementById("confirmWrap").style.display = "block";
+          document.getElementById("pw2").required = true;
+          btn.textContent = "Save Password & Sign In";
+        } else {
+          mode = "login";
+          document.getElementById("subtitle").textContent = "Enter your password to view the live desk feed and logs.";
+          btn.textContent = "Sign In";
+        }
+        btn.disabled = false;
+      } catch (e) {
+        document.getElementById("subtitle").textContent = "Could not reach CatDeskDetector.";
+        showErr("Connection error: " + e.message);
+      }
+    }
+
+    async function submitForm(e) {
+      e.preventDefault();
+      showErr("");
+      const pw = document.getElementById("pw").value;
+      if (mode === "setup") {
+        const pw2 = document.getElementById("pw2").value;
+        if (pw !== pw2) {
+          showErr("Passwords do not match.");
+          return;
+        }
+      }
+      const url = mode === "setup" ? "/api/auth/setup" : "/api/auth/login";
+      try {
+        const res = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ password: pw })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          const detail = Array.isArray(data.detail) ? data.detail.map(x => x.msg).join("; ") : (data.detail || "Authentication failed");
+          showErr(detail);
+          return;
+        }
+        window.location.replace("/");
+      } catch (e) {
+        showErr("Network error: " + e.message);
+      }
+    }
+
+    init();
+  </script>
+</body>
+</html>
