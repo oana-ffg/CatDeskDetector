@@ -688,3 +688,158 @@ pub fn save_config(cfg: &DetectorConfig, path: &Path) -> Result<(), ConfigError>
     fs::rename(&tmp, path)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn sample_webhook(kind: WebhookKind) -> WebhookTarget {
+        WebhookTarget {
+            name: "mac-guard".into(),
+            url: "http://192.0.2.20:38471".into(),
+            kind,
+            enabled: true,
+            timeout_seconds: 3.0,
+            events: vec!["cat_on_desk".into(), "cat_off_desk".into()],
+            source_id: "cat-desk-detector".into(),
+            ttl_seconds: 300,
+            secret_target: None,
+        }
+    }
+
+    #[test]
+    fn load_config_creates_default_and_round_trips() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("nested").join("config.json");
+        assert!(!path.exists());
+
+        let created = load_config(&path).unwrap();
+        assert!(path.exists());
+        assert_eq!(created.effective_bind_host(), "127.0.0.1");
+
+        let mut updated = created;
+        updated.enter_confidence = 0.6;
+        updated.webhooks.push(sample_webhook(WebhookKind::Catguard));
+        save_config(&updated, &path).unwrap();
+
+        let reloaded = load_config(&path).unwrap();
+        assert_eq!(reloaded, updated);
+    }
+
+    #[test]
+    fn load_config_migrates_legacy_host_and_pt_weights() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.json");
+        fs::write(
+            &path,
+            r#"{
+                "host": "0.0.0.0",
+                "primary_model": { "name": "yolo11m", "weights": "yolo11m.pt", "device": "cuda" }
+            }"#,
+        )
+        .unwrap();
+
+        let cfg = load_config(&path).unwrap();
+        assert!(cfg.lan_enabled);
+        assert_eq!(cfg.effective_bind_host(), "0.0.0.0");
+        assert_eq!(cfg.primary_model.onnx_filename(), "yolo11m.onnx");
+    }
+
+    #[test]
+    fn validate_rejects_invalid_geometry_and_thresholds() {
+        let cfg = DetectorConfig {
+            desk_polygon: vec![[0.1, 0.1], [0.9, 0.9]],
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err(), "polygon needs at least 3 vertices");
+
+        let cfg = DetectorConfig {
+            desk_polygon: vec![[0.0, 0.0], [1.1, 0.0], [0.5, 0.5]],
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err(), "out-of-range vertex");
+
+        let cfg = DetectorConfig {
+            inference_crop: RectNorm {
+                name: "inverted".into(),
+                x1: 0.8,
+                y1: 0.2,
+                x2: 0.2,
+                y2: 0.8,
+            },
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err(), "inverted rect");
+
+        let cfg = DetectorConfig {
+            enter_confidence: f64::NAN,
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err(), "NaN confidence");
+
+        let cfg = DetectorConfig {
+            port: 80,
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err(), "privileged port");
+
+        let cfg = DetectorConfig {
+            allowed_hosts: Vec::new(),
+            ..Default::default()
+        };
+        assert!(cfg.validate().is_err(), "empty allowed_hosts");
+    }
+
+    #[test]
+    fn validate_rejects_unsafe_model_specs() {
+        for bad_weights in [
+            "../evil.onnx",
+            "sub/model.onnx",
+            r"sub\model.onnx",
+            "model.bin",
+            "model name.onnx",
+        ] {
+            let mut spec = default_primary_model();
+            spec.weights = bad_weights.into();
+            assert!(spec.validate().is_err(), "{bad_weights}");
+        }
+
+        let mut spec = default_primary_model();
+        spec.device = "tpu".into();
+        assert!(spec.validate().is_err());
+
+        let mut spec = default_primary_model();
+        spec.imgsz = 160;
+        assert!(spec.validate().is_err());
+    }
+
+    #[test]
+    fn validate_rejects_invalid_webhooks() {
+        let mut hook = sample_webhook(WebhookKind::Catguard);
+        assert!(hook.validate().is_ok());
+        assert_eq!(
+            hook.effective_secret_target(),
+            "CatDeskDetector/webhooks/mac-guard"
+        );
+
+        hook.name = "bad name!".into();
+        assert!(hook.validate().is_err());
+
+        let mut hook = sample_webhook(WebhookKind::Generic);
+        hook.url = "file:///etc/passwd".into();
+        assert!(hook.validate().is_err());
+
+        let mut hook = sample_webhook(WebhookKind::Catguard);
+        hook.source_id = "-leading-dash".into();
+        assert!(hook.validate().is_err());
+
+        let mut hook = sample_webhook(WebhookKind::Catguard);
+        hook.ttl_seconds = 0;
+        assert!(hook.validate().is_err());
+
+        let mut hook = sample_webhook(WebhookKind::Catguard);
+        hook.secret_target = Some("CatDeskDetector/webhooks/other".into());
+        assert!(hook.validate().is_err());
+    }
+}
