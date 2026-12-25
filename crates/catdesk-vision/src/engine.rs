@@ -8,7 +8,9 @@ use crate::camera::{
 };
 use crate::detector::{InferenceOutput, OnnxCatDetector, VisionDetection};
 use crate::error::VisionError;
-use crate::overlay::{OverlayDetection, OverlayScene, OverlayStatus, encode_jpeg, render_overlay};
+use crate::overlay::{
+    OverlayDetection, OverlayScene, OverlayStatus, encode_jpeg, render_clean, render_overlay,
+};
 use catdesk_core::config::{DetectorConfig, PointNorm, save_config};
 use catdesk_core::geometry::{
     DeskMasks, EvaluatedDetection, RawDetection, SegMask, compute_desk_motion_score,
@@ -609,16 +611,7 @@ impl DetectorEngine {
             };
             render_overlay(&frame, &scene, None).map_err(|e| e.to_string())?
         } else if cfg.mask_monitors && !cfg.privacy_masks.is_empty() {
-            let scene = OverlayScene {
-                desk_polygon: &[],
-                extra_zones: &[],
-                privacy_masks: &cfg.privacy_masks,
-                mask_monitors: true,
-                detections: &[],
-                status: OverlayStatus::Clear,
-                timestamp: "",
-            };
-            render_overlay(&frame, &scene, None).map_err(|e| e.to_string())?
+            render_clean(&frame, &cfg.privacy_masks, true, None).map_err(|e| e.to_string())?
         } else {
             (*frame).clone()
         };
@@ -773,17 +766,13 @@ impl DetectorEngine {
         let annotated_jpg =
             encode_jpeg(&annotated_rgb, SNAPSHOT_JPEG_QUALITY).map_err(|e| e.to_string())?;
 
-        let clean_scene = OverlayScene {
-            desk_polygon: &[],
-            extra_zones: &[],
-            privacy_masks: &cfg.privacy_masks,
-            mask_monitors: cfg.mask_monitors,
-            detections: &[],
-            status: OverlayStatus::Clear,
-            timestamp: "",
-        };
-        let clean_rgb = render_overlay(frame, &clean_scene, Some(SNAPSHOT_MAX_WIDTH))
-            .map_err(|e| e.to_string())?;
+        let clean_rgb = render_clean(
+            frame,
+            &cfg.privacy_masks,
+            cfg.mask_monitors,
+            Some(SNAPSHOT_MAX_WIDTH),
+        )
+        .map_err(|e| e.to_string())?;
         let clean_jpg =
             encode_jpeg(&clean_rgb, SNAPSHOT_JPEG_QUALITY).map_err(|e| e.to_string())?;
 
@@ -890,7 +879,7 @@ impl DetectorEngine {
     fn primary_loop(self: Arc<Self>) {
         let mut prev_gray: Option<(u32, u32, Vec<u8>)> = None;
         let mut last_processed_mono: Option<f64> = None;
-        let mut last_shadow_enqueue = 0.0f64;
+        let mut last_shadow_enqueue: Option<f64> = None;
         let mut consecutive_primary_errors: u32 = 0;
         let mut primary_panic_active = false;
         let mut camera_alert_active = false;
@@ -1103,14 +1092,15 @@ impl DetectorEngine {
 
                 let is_transition = transition.is_some();
                 let should_shadow = is_transition
-                    || ((now_mono - last_shadow_enqueue) >= cfg.shadow_eval_min_interval_seconds
+                    || (last_shadow_enqueue
+                        .is_none_or(|prev| (now_mono - prev) >= cfg.shadow_eval_min_interval_seconds)
                         && (motion_score >= cfg.motion_threshold
                             || primary_comp.max_any_cat_conf >= 0.15
                             || current_state == PresenceState::CatOnDesk));
 
                 if should_shadow {
                     if !is_transition {
-                        last_shadow_enqueue = now_mono;
+                        last_shadow_enqueue = Some(now_mono);
                     }
                     let reason = transition
                         .as_ref()
@@ -1200,9 +1190,7 @@ impl DetectorEngine {
     }
 
     fn shadow_loop(self: Arc<Self>) {
-        let mut last_snapshot_mono = 0.0f64;
-        let mut last_disagreement_mono = 0.0f64;
-        let mut last_steady_mono = 0.0f64;
+        let mut cooldowns = SnapshotCooldowns::default();
         let mut last_verdict_sig: Option<Vec<bool>> = None;
         let mut shadow_err_counts: BTreeMap<String, u32> = BTreeMap::new();
         let mut shadow_panic_active = false;
@@ -1299,17 +1287,15 @@ impl DetectorEngine {
                 let disagreement = any_hit && hits.iter().any(|&h| !h);
                 let verdict_unchanged = last_verdict_sig.as_ref() == Some(&hits);
 
-                let save_snapshot = if job.force_snapshot {
-                    true
-                } else if job.primary_state == PresenceState::CatOnDesk && verdict_unchanged {
-                    now - last_steady_mono >= cfg.steady_cat_heartbeat_seconds
-                } else if disagreement {
-                    now - last_disagreement_mono >= cfg.disagreement_cooldown_seconds
-                } else if any_suspect {
-                    now - last_snapshot_mono >= cfg.snapshot_cooldown_seconds
-                } else {
-                    false
-                };
+                let save_snapshot = cooldowns.should_save(
+                    job.force_snapshot,
+                    job.primary_state,
+                    verdict_unchanged,
+                    disagreement,
+                    any_suspect,
+                    now,
+                    &cfg,
+                );
 
                 let reason = if job.force_snapshot {
                     job.reason.as_str()
@@ -1329,13 +1315,7 @@ impl DetectorEngine {
                         job.primary_state,
                     ) {
                         Ok(imgs) => {
-                            last_snapshot_mono = now;
-                            if disagreement {
-                                last_disagreement_mono = now;
-                            }
-                            if job.primary_state == PresenceState::CatOnDesk {
-                                last_steady_mono = now;
-                            }
+                            cooldowns.record(now, disagreement, job.primary_state);
                             imgs
                         }
                         Err(err) => {
@@ -1409,5 +1389,74 @@ impl DetectorEngine {
                 );
             }
         }
+    }
+}
+
+#[derive(Default)]
+struct SnapshotCooldowns {
+    last_snapshot: Option<f64>,
+    last_disagreement: Option<f64>,
+    last_steady: Option<f64>,
+}
+
+impl SnapshotCooldowns {
+    #[allow(clippy::too_many_arguments)]
+    fn should_save(
+        &self,
+        force_snapshot: bool,
+        primary_state: PresenceState,
+        verdict_unchanged: bool,
+        disagreement: bool,
+        any_suspect: bool,
+        now: f64,
+        cfg: &DetectorConfig,
+    ) -> bool {
+        if force_snapshot {
+            true
+        } else if primary_state == PresenceState::CatOnDesk && verdict_unchanged {
+            self.last_steady
+                .is_none_or(|t| now - t >= cfg.steady_cat_heartbeat_seconds)
+        } else if disagreement {
+            self.last_disagreement
+                .is_none_or(|t| now - t >= cfg.disagreement_cooldown_seconds)
+        } else if any_suspect {
+            self.last_snapshot
+                .is_none_or(|t| now - t >= cfg.snapshot_cooldown_seconds)
+        } else {
+            false
+        }
+    }
+
+    fn record(&mut self, now: f64, disagreement: bool, primary_state: PresenceState) {
+        self.last_snapshot = Some(now);
+        if disagreement {
+            self.last_disagreement = Some(now);
+        }
+        if primary_state == PresenceState::CatOnDesk {
+            self.last_steady = Some(now);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_cooldowns_allow_first_capture_right_after_startup() {
+        let cfg = DetectorConfig::default();
+        let mut cooldowns = SnapshotCooldowns::default();
+
+        // Immediately after startup (t = 1.0s < 20s/30s cooldowns), first suspect or disagreement saves.
+        assert!(cooldowns.should_save(false, PresenceState::Clear, false, true, true, 1.0, &cfg));
+        assert!(cooldowns.should_save(false, PresenceState::Clear, false, false, true, 1.0, &cfg));
+
+        cooldowns.record(1.0, true, PresenceState::Clear);
+        // Within cooldown window -> suppressed.
+        assert!(!cooldowns.should_save(false, PresenceState::Clear, false, true, true, 10.0, &cfg));
+        assert!(!cooldowns.should_save(false, PresenceState::Clear, false, false, true, 20.0, &cfg));
+        // Once elapsed -> allowed again.
+        assert!(cooldowns.should_save(false, PresenceState::Clear, false, true, true, 21.0, &cfg));
+        assert!(cooldowns.should_save(false, PresenceState::Clear, false, false, true, 31.0, &cfg));
     }
 }

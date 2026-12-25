@@ -846,6 +846,7 @@
         if (st.errors) {
           if (st.errors.engine) errs.push(st.errors.engine);
           if (st.errors.storage) errs.push(st.errors.storage);
+          if (st.errors.auth) errs.push("Auth: " + st.errors.auth);
           if (st.errors.pushover) errs.push("Pushover: " + st.errors.pushover);
           for (const [k, v] of Object.entries(st.errors.shadow || {})) errs.push(`Shadow ${k}: ${v}`);
           for (const [k, v] of Object.entries(st.errors.webhooks || {})) errs.push(`Webhook ${k}: ${v}`);

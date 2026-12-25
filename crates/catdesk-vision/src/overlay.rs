@@ -106,6 +106,30 @@ pub fn render_overlay(
     })
 }
 
+/// Scale `frame` down to `max_width` if it is wider and apply only privacy masks,
+/// with no zones, boxes, or status badge (for clean calibration and CLI snapshots).
+pub fn render_clean(
+    frame: &RgbFrame,
+    privacy_masks: &[RectNorm],
+    mask_monitors: bool,
+    max_width: Option<u32>,
+) -> Result<RgbFrame, VisionError> {
+    frame.validate()?;
+    let mut canvas = Canvas::from_frame(frame, max_width);
+    if mask_monitors {
+        for mask in privacy_masks {
+            canvas.draw_privacy_mask(mask);
+        }
+    }
+    Ok(RgbFrame {
+        width: canvas.width as u32,
+        height: canvas.height as u32,
+        data: canvas.pixels,
+        captured_mono_secs: frame.captured_mono_secs,
+        captured_utc: frame.captured_utc.clone(),
+    })
+}
+
 pub fn encode_jpeg(frame: &RgbFrame, quality: u8) -> Result<Vec<u8>, VisionError> {
     frame.validate()?;
     let mut jpeg = Vec::with_capacity(frame.data.len() / 8);
@@ -635,6 +659,30 @@ mod tests {
                 .pixels()
                 .all(|p| p.0.iter().all(|v| v.abs_diff(100) <= 2))
         );
+    }
+
+    #[test]
+    fn render_clean_applies_privacy_masks_without_status_badge() {
+        let masks = [RectNorm {
+            name: "screen".into(),
+            x1: 0.5,
+            y1: 0.5,
+            x2: 0.9,
+            y2: 0.9,
+        }];
+        let clean = render_clean(&grey_frame(640, 360), &masks, true, None).unwrap();
+        // Privacy mask is applied.
+        assert_eq!(pixel(&clean, 450, 250), MASK_FILL);
+        // Top-left corner (where render_overlay stamps the green CLEAR pill) stays untouched grey.
+        for y in 0..32 {
+            for x in 0..120 {
+                assert_eq!(pixel(&clean, x, y), GREY, "unexpected pixel at ({x}, {y})");
+            }
+        }
+        // When mask_monitors is false, the whole image stays untouched.
+        let unmasked = render_clean(&grey_frame(640, 360), &masks, false, Some(320)).unwrap();
+        assert_eq!((unmasked.width, unmasked.height), (320, 180));
+        assert_eq!(pixel(&unmasked, 225, 125), GREY);
     }
 
     #[test]

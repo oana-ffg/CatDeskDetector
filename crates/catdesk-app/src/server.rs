@@ -57,6 +57,11 @@ pub struct AppShared {
     pub shutdown_notify: Arc<Notify>,
 }
 
+pub enum RemoveWebhookError {
+    NotFound,
+    Other(String),
+}
+
 impl AppShared {
     pub fn lan_urls(&self) -> Vec<String> {
         let cfg = self.engine.config();
@@ -80,7 +85,13 @@ impl AppShared {
         let cfg = self.engine.config();
         let pushover_configured =
             PushoverCredentials::load(&*self.secrets, &cfg.pushover_credential_target).is_ok();
-        let auth_configured = self.auth.is_configured().unwrap_or(false);
+        let (auth_configured, auth_error) = match self.auth.is_configured() {
+            Ok(v) => (v, None),
+            Err(e) => {
+                tracing::error!(%e, "Failed reading web login credential status");
+                (false, Some(e.to_string()))
+            }
+        };
         let bound_addr = self
             .bound_addr
             .read()
@@ -103,6 +114,11 @@ impl AppShared {
             obj.insert("pushover_configured".into(), json!(pushover_configured));
             obj.insert("auth_configured".into(), json!(auth_configured));
             obj.insert("version".into(), json!(env!("CARGO_PKG_VERSION")));
+            if let Some(err) = auth_error
+                && let Some(errors_obj) = obj.get_mut("errors").and_then(Value::as_object_mut)
+            {
+                errors_obj.insert("auth".into(), json!(err));
+            }
         }
         val
     }
@@ -173,6 +189,39 @@ impl AppShared {
         })?;
         self.sync_tray_now();
         Ok(())
+    }
+
+    pub fn remove_webhook(&self, name: &str) -> Result<Vec<WebhookTarget>, RemoveWebhookError> {
+        let mut removed: Option<WebhookTarget> = None;
+        let saved = self
+            .engine
+            .try_update_config(|cfg| {
+                let Some(pos) = cfg.webhooks.iter().position(|h| h.name == name) else {
+                    return Err("NOT_FOUND".into());
+                };
+                removed = Some(cfg.webhooks.remove(pos));
+                Ok(())
+            })
+            .map_err(|e| {
+                if e == "NOT_FOUND" {
+                    RemoveWebhookError::NotFound
+                } else {
+                    RemoveWebhookError::Other(e)
+                }
+            })?;
+        if let Some(hook) = removed
+            && let Err(e) = self.secrets.delete(&hook.effective_secret_target())
+        {
+            tracing::error!(
+                %e,
+                webhook = name,
+                "Webhook removed from config but failed deleting its secret"
+            );
+            return Err(RemoveWebhookError::Other(format!(
+                "Webhook removed from config, but failed deleting stored secret: {e}"
+            )));
+        }
+        Ok(saved.webhooks)
     }
 }
 
@@ -432,7 +481,12 @@ async fn security_and_auth_middleware(
         let Ok(parsed) = url::Url::parse(origin_str) else {
             return (StatusCode::FORBIDDEN, "Malformed Origin header").into_response();
         };
-        let origin_host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+        let origin_host = parsed
+            .host_str()
+            .unwrap_or("")
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_ascii_lowercase();
         let origin_port = parsed.port_or_known_default();
         let expected_port = host_port.or(Some(80));
         if origin_host != host_lower || origin_port != expected_port {
@@ -508,8 +562,14 @@ async fn auth_status_handler(
     State(app): State<Arc<AppShared>>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
     headers: HeaderMap,
-) -> impl IntoResponse {
-    let configured = app.auth.is_configured().unwrap_or(false);
+) -> Response {
+    let configured = match app.auth.is_configured() {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::error!(%e, "Cannot read web login credential status");
+            return map_auth_error(e).into_response();
+        }
+    };
     let authenticated = is_request_authenticated(&app, &headers, peer);
     let is_desktop = is_desktop_session(&app, &headers, peer);
     // Only advertise unconfigured state on loopback so LAN scanners can't probe setup window
@@ -520,6 +580,7 @@ async fn auth_status_handler(
         "is_desktop": is_desktop,
         "auth_enabled": app.engine.config().auth_enabled
     }))
+    .into_response()
 }
 
 #[derive(Deserialize)]
@@ -1039,20 +1100,22 @@ async fn add_webhook_handler(
         )
             .into_response();
     }
-    if let Some(secret) = body.secret
-        && !secret.is_empty()
-        && let Err(e) = app.secrets.write_plain_utf16(
-            &target.effective_secret_target(),
-            "CatDeskDetector Webhook",
-            "HMAC shared secret for CatDeskDetector webhook",
-            &secret,
-        )
-    {
-        return (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "detail": format!("Failed saving secret: {e}") })),
-        )
-            .into_response();
+    if let Some(secret) = body.secret {
+        let clean = secret.trim_start_matches('\u{FEFF}').trim();
+        if !clean.is_empty()
+            && let Err(e) = app.secrets.write_plain_utf16(
+                &target.effective_secret_target(),
+                "CatDeskDetector Webhook",
+                "HMAC shared secret for CatDeskDetector webhook",
+                clean,
+            )
+        {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "detail": format!("Failed saving secret: {e}") })),
+            )
+                .into_response();
+        }
     }
     match app.engine.update_config(|cfg| {
         cfg.webhooks.retain(|h| h.name != body.name);
@@ -1071,25 +1134,14 @@ async fn remove_webhook_handler(
     State(app): State<Arc<AppShared>>,
     AxumPath(name): AxumPath<String>,
 ) -> Response {
-    let existing = app
-        .engine
-        .config()
-        .webhooks
-        .into_iter()
-        .find(|h| h.name == name);
-    let Some(hook) = existing else {
-        return (
+    match app.remove_webhook(&name) {
+        Ok(webhooks) => Json(json!({ "webhooks": webhooks })).into_response(),
+        Err(RemoveWebhookError::NotFound) => (
             StatusCode::NOT_FOUND,
             Json(json!({ "detail": "Webhook not found" })),
         )
-            .into_response();
-    };
-    let _ = app.secrets.delete(&hook.effective_secret_target());
-    match app.engine.update_config(|cfg| {
-        cfg.webhooks.retain(|h| h.name != name);
-    }) {
-        Ok(saved) => Json(json!({ "webhooks": saved.webhooks })).into_response(),
-        Err(e) => (
+            .into_response(),
+        Err(RemoveWebhookError::Other(e)) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "detail": e })),
         )
@@ -1460,6 +1512,185 @@ mod tests {
         req.extensions_mut()
             .insert(ConnectInfo(SocketAddr::new(IpAddr::V4(Ipv4Addr::from(ip)), 55555)));
         req
+    }
+
+    #[tokio::test]
+    async fn ipv6_loopback_origin_matches_host_and_rejects_wrong_port() {
+        let (app, _dir) = make_test_app();
+        let router = build_router(Arc::clone(&app));
+        let v6_peer = ConnectInfo(SocketAddr::new(
+            IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            55555,
+        ));
+
+        let mut ok_req = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/api/auth/logout")
+            .header(HOST, "[::1]:8787")
+            .header(ORIGIN, "http://[::1]:8787")
+            .body(Body::empty())
+            .unwrap();
+        ok_req.extensions_mut().insert(v6_peer);
+        assert_eq!(
+            router.clone().oneshot(ok_req).await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        let mut wrong_port = HttpRequest::builder()
+            .method(Method::POST)
+            .uri("/api/auth/logout")
+            .header(HOST, "[::1]:8787")
+            .header(ORIGIN, "http://[::1]:9999")
+            .body(Body::empty())
+            .unwrap();
+        wrong_port.extensions_mut().insert(v6_peer);
+        assert_eq!(
+            router.oneshot(wrong_port).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        app.engine.stop();
+    }
+
+    #[tokio::test]
+    async fn corrupt_auth_credential_errors_instead_of_reopening_setup() {
+        let (app, _dir) = make_test_app();
+        app.secrets
+            .write_plain_utf16(
+                &app.engine.config().auth_credential_target,
+                "user",
+                "comment",
+                "corrupted-not-json",
+            )
+            .unwrap();
+        let router = build_router(Arc::clone(&app));
+
+        let auth_st = with_peer(
+            HttpRequest::builder()
+                .uri("/api/auth/status")
+                .header(HOST, "127.0.0.1:8787")
+                .body(Body::empty())
+                .unwrap(),
+            [127, 0, 0, 1],
+        );
+        assert_eq!(
+            router.oneshot(auth_st).await.unwrap().status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+
+        let full_status = app.full_status_json();
+        assert!(
+            full_status["errors"]["auth"].as_str().is_some(),
+            "corrupt credential error must surface in full_status_json: {full_status}"
+        );
+        app.engine.stop();
+    }
+
+    #[tokio::test]
+    async fn webhook_secret_trimming_and_delete_errors_are_handled_safely() {
+        use crate::ipc_server::dispatch_request;
+        use catdesk_core::ipc::IpcRequest;
+        use catdesk_core::secrets::SecretError;
+
+        struct FailingDeleteStore {
+            inner: MemorySecretStore,
+        }
+        impl SecretStore for FailingDeleteStore {
+            fn read_utf16_bytes(&self, target: &str) -> Result<Option<Vec<u8>>, SecretError> {
+                self.inner.read_utf16_bytes(target)
+            }
+            fn write_utf16_bytes(
+                &self,
+                target: &str,
+                username: &str,
+                comment: &str,
+                bytes: &[u8],
+            ) -> Result<(), SecretError> {
+                self.inner.write_utf16_bytes(target, username, comment, bytes)
+            }
+            fn delete(&self, target: &str) -> Result<(), SecretError> {
+                Err(SecretError::Backend(
+                    target.to_string(),
+                    "simulated delete failure".into(),
+                ))
+            }
+        }
+
+        let (base_app, _dir) = make_test_app();
+        let failing_secrets: Arc<dyn SecretStore> = Arc::new(FailingDeleteStore {
+            inner: MemorySecretStore::new(),
+        });
+        let (tx, _rx) = watch::channel(("127.0.0.1".into(), 8787));
+        let app = Arc::new(AppShared {
+            engine: Arc::clone(&base_app.engine),
+            auth: Arc::clone(&base_app.auth),
+            secrets: Arc::clone(&failing_secrets),
+            transport: Arc::clone(&base_app.transport),
+            ui: UiHandle::new(),
+            desktop_token: base_app.desktop_token.clone(),
+            exe_path: base_app.exe_path.clone(),
+            lan_rebind_tx: tx,
+            bound_addr: std::sync::RwLock::new("127.0.0.1:8787".into()),
+            bind_error: std::sync::RwLock::new(None),
+            shutdown_notify: Arc::new(Notify::new()),
+        });
+
+        // BOM followed by whitespace around a secret is trimmed properly.
+        let add = dispatch_request(
+            &app,
+            IpcRequest::WebhookAdd {
+                name: "guard".into(),
+                url: "http://192.0.2.20:38471".into(),
+                kind: WebhookKind::Catguard,
+                source_id: "cat-desk-detector".into(),
+                ttl_seconds: 300,
+                secret: Some("\u{FEFF}  my-secret  \n".into()),
+            },
+        );
+        assert!(add.ok, "{:?}", add.error);
+        assert_eq!(
+            failing_secrets
+                .read_plain_utf16("CatDeskDetector/webhooks/guard")
+                .unwrap()
+                .as_deref(),
+            Some("my-secret")
+        );
+
+        // Updating with a whitespace-only secret must NOT clobber the existing secret.
+        let update_blank = dispatch_request(
+            &app,
+            IpcRequest::WebhookAdd {
+                name: "guard".into(),
+                url: "http://192.0.2.20:38471".into(),
+                kind: WebhookKind::Catguard,
+                source_id: "cat-desk-detector".into(),
+                ttl_seconds: 300,
+                secret: Some("\u{FEFF}   ".into()),
+            },
+        );
+        assert!(update_blank.ok);
+        assert_eq!(
+            failing_secrets
+                .read_plain_utf16("CatDeskDetector/webhooks/guard")
+                .unwrap()
+                .as_deref(),
+            Some("my-secret")
+        );
+
+        // Secret deletion failure during removal must be surfaced, not silently swallowed.
+        let remove = dispatch_request(&app, IpcRequest::WebhookRemove { name: "guard".into() });
+        assert!(!remove.ok);
+        assert!(
+            remove
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("simulated delete failure")),
+            "{:?}",
+            remove.error
+        );
+        // Config entry was already removed atomically before secret cleanup.
+        assert!(app.engine.config().webhooks.is_empty());
+
+        base_app.engine.stop();
     }
 
     #[tokio::test]
