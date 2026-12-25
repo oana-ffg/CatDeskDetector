@@ -1379,7 +1379,7 @@ async fn issue_submit_handler(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use axum::http::Request as HttpRequest;
     use catdesk_core::http_client::{HttpRequest as CoreHttpReq, HttpResponse, TransportError};
@@ -1402,7 +1402,7 @@ mod tests {
         }
     }
 
-    fn make_test_app() -> (Arc<AppShared>, TempDir) {
+    pub(crate) fn make_test_app() -> (Arc<AppShared>, TempDir) {
         let dir = TempDir::new().unwrap();
         let data_dir = dir.path().join("data");
         let models_dir = dir.path().join("models");
@@ -1635,6 +1635,220 @@ mod tests {
         let cfg = app.engine.config();
         assert!((cfg.enter_confidence - 0.55).abs() < 1e-6);
         assert_eq!(cfg.webhooks.len(), 1);
+        app.engine.stop();
+    }
+
+    #[tokio::test]
+    async fn desktop_token_bootstraps_loopback_session_only() {
+        let (app, _dir) = make_test_app();
+        let router = build_router(Arc::clone(&app));
+
+        // Non-loopback peer presenting the desktop token must NOT receive the desktop cookie.
+        let lan_bootstrap = with_peer(
+            HttpRequest::builder()
+                .uri(format!("/?desktop_token={}&tab=lan", app.desktop_token))
+                .header(HOST, "192.0.2.10:8787")
+                .body(Body::empty())
+                .unwrap(),
+            [192, 0, 2, 50],
+        );
+        let lan_resp = router.clone().oneshot(lan_bootstrap).await.unwrap();
+        assert_eq!(lan_resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(lan_resp.headers().get("location").unwrap(), "/login");
+        assert!(lan_resp.headers().get(SET_COOKIE).is_none());
+
+        // Loopback peer presenting the desktop token gets the HttpOnly desktop cookie and tab redirect.
+        let local_bootstrap = with_peer(
+            HttpRequest::builder()
+                .uri(format!("/?desktop_token={}&tab=lan", app.desktop_token))
+                .header(HOST, "127.0.0.1:8787")
+                .body(Body::empty())
+                .unwrap(),
+            [127, 0, 0, 1],
+        );
+        let local_resp = router.oneshot(local_bootstrap).await.unwrap();
+        assert_eq!(local_resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(local_resp.headers().get("location").unwrap(), "/?tab=lan");
+        let set_cookie = local_resp
+            .headers()
+            .get(SET_COOKIE)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(set_cookie.contains(DESKTOP_COOKIE));
+        assert!(set_cookie.contains("HttpOnly"));
+        app.engine.stop();
+    }
+
+    #[tokio::test]
+    async fn put_config_rejects_security_and_binding_field_changes() {
+        let (app, _dir) = make_test_app();
+        let router = build_router(Arc::clone(&app));
+        let desktop_cookie = format!("{DESKTOP_COOKIE}={}", app.desktop_token);
+
+        let mut tampered = app.engine.config();
+        tampered.auth_enabled = false;
+        let req = with_peer(
+            HttpRequest::builder()
+                .method(Method::PUT)
+                .uri("/api/config")
+                .header(HOST, "127.0.0.1:8787")
+                .header(COOKIE, &desktop_cookie)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&tampered).unwrap()))
+                .unwrap(),
+            [127, 0, 0, 1],
+        );
+        assert_eq!(
+            router.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        assert!(app.engine.config().auth_enabled);
+
+        // Non-security tuning updates through PUT /api/config still succeed.
+        let mut tuning = app.engine.config();
+        tuning.exit_clear_seconds = 12.0;
+        let req2 = with_peer(
+            HttpRequest::builder()
+                .method(Method::PUT)
+                .uri("/api/config")
+                .header(HOST, "127.0.0.1:8787")
+                .header(COOKIE, &desktop_cookie)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::to_vec(&tuning).unwrap()))
+                .unwrap(),
+            [127, 0, 0, 1],
+        );
+        assert_eq!(
+            router.oneshot(req2).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert!((app.engine.config().exit_clear_seconds - 12.0).abs() < 1e-6);
+        app.engine.stop();
+    }
+
+    #[tokio::test]
+    async fn web_api_updates_zone_webhooks_and_comparison_labels() {
+        let (app, _dir) = make_test_app();
+        let router = build_router(Arc::clone(&app));
+        let desktop_cookie = format!("{DESKTOP_COOKIE}={}", app.desktop_token);
+
+        // PUT /api/zone updates the polygon and rejects invalid polygons.
+        let zone_req = with_peer(
+            HttpRequest::builder()
+                .method(Method::PUT)
+                .uri("/api/zone")
+                .header(HOST, "127.0.0.1:8787")
+                .header(COOKIE, &desktop_cookie)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"points":[[0.1,0.2],[0.8,0.2],[0.8,0.7],[0.1,0.7]]}"#,
+                ))
+                .unwrap(),
+            [127, 0, 0, 1],
+        );
+        assert_eq!(
+            router.clone().oneshot(zone_req).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(app.engine.config().desk_polygon.len(), 4);
+
+        // POST /api/webhooks stores the webhook and its secret; DELETE removes both.
+        let add_wh = with_peer(
+            HttpRequest::builder()
+                .method(Method::POST)
+                .uri("/api/webhooks")
+                .header(HOST, "127.0.0.1:8787")
+                .header(COOKIE, &desktop_cookie)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"name":"mac-guard","url":"http://192.0.2.20:38471","kind":"catguard","secret":"shared-secret-value"}"#,
+                ))
+                .unwrap(),
+            [127, 0, 0, 1],
+        );
+        assert_eq!(
+            router.clone().oneshot(add_wh).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            app.secrets
+                .read_plain_utf16("CatDeskDetector/webhooks/mac-guard")
+                .unwrap()
+                .as_deref(),
+            Some("shared-secret-value")
+        );
+
+        let del_wh = with_peer(
+            HttpRequest::builder()
+                .method(Method::DELETE)
+                .uri("/api/webhooks/mac-guard")
+                .header(HOST, "127.0.0.1:8787")
+                .header(COOKIE, &desktop_cookie)
+                .body(Body::empty())
+                .unwrap(),
+            [127, 0, 0, 1],
+        );
+        assert_eq!(
+            router.clone().oneshot(del_wh).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert!(app.engine.config().webhooks.is_empty());
+        assert_eq!(
+            app.secrets
+                .read_plain_utf16("CatDeskDetector/webhooks/mac-guard")
+                .unwrap(),
+            None
+        );
+
+        // Labeling an unknown comparison returns 404; labeling a real one returns 200.
+        let missing_label = with_peer(
+            HttpRequest::builder()
+                .method(Method::POST)
+                .uri("/api/comparisons/missing123/label")
+                .header(HOST, "127.0.0.1:8787")
+                .header(COOKIE, &desktop_cookie)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"label":"false_positive"}"#))
+                .unwrap(),
+            [127, 0, 0, 1],
+        );
+        assert_eq!(
+            router.clone().oneshot(missing_label).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+
+        let logged = app
+            .engine
+            .logger()
+            .log_comparison(
+                &catdesk_core::logger_store::NewComparison {
+                    reason: "manual_capture",
+                    motion_score: 0.2,
+                    primary_state: PresenceState::Clear,
+                    models: &[],
+                    images: None,
+                    label: None,
+                },
+                &app.engine.config(),
+            )
+            .unwrap();
+        let ok_label = with_peer(
+            HttpRequest::builder()
+                .method(Method::POST)
+                .uri(format!("/api/comparisons/{}/label", logged.id))
+                .header(HOST, "127.0.0.1:8787")
+                .header(COOKIE, &desktop_cookie)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"label":"true_positive","note":"napping"}"#))
+                .unwrap(),
+            [127, 0, 0, 1],
+        );
+        assert_eq!(
+            router.oneshot(ok_label).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(app.engine.logger().scoreboard_summary().labeled_count, 1);
         app.engine.stop();
     }
 }

@@ -549,3 +549,162 @@ pub fn windows_build_number() -> u32 {
         19041
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::tests::make_test_app;
+    use catdesk_core::config::WebhookKind;
+
+    #[test]
+    fn ipc_zone_pause_and_lan_toggle_update_state_and_config() {
+        let (app, _dir) = make_test_app();
+        let mut rebind_rx = app.lan_rebind_tx.subscribe();
+
+        // Invalid zone is rejected.
+        let bad_zone = dispatch_request(
+            &app,
+            IpcRequest::SetZone {
+                points: vec![[0.1, 0.1], [0.5, 0.5]],
+            },
+        );
+        assert!(!bad_zone.ok);
+
+        // Valid zone updates config.
+        let pts = vec![[0.1, 0.4], [0.8, 0.4], [0.8, 0.7], [0.1, 0.7]];
+        let ok_zone = dispatch_request(&app, IpcRequest::SetZone { points: pts.clone() });
+        assert!(ok_zone.ok);
+        assert_eq!(app.engine.config().desk_polygon, pts);
+
+        // Pause updates engine state.
+        let pause = dispatch_request(&app, IpcRequest::Pause { paused: true });
+        assert!(pause.ok);
+        assert!(app.engine.status().paused);
+
+        // LAN toggle updates config and notifies bind supervisor channel.
+        let lan_on = dispatch_request(&app, IpcRequest::SetLan { enabled: true });
+        assert!(lan_on.ok);
+        assert!(app.engine.config().lan_enabled);
+        assert_eq!(rebind_rx.borrow_and_update().0, "0.0.0.0");
+
+        let lan_off = dispatch_request(&app, IpcRequest::SetLan { enabled: false });
+        assert!(lan_off.ok);
+        assert!(!app.engine.config().lan_enabled);
+        assert_eq!(rebind_rx.borrow_and_update().0, "127.0.0.1");
+
+        app.engine.stop();
+    }
+
+    #[test]
+    fn ipc_pushover_set_validates_and_preserves_existing_user_key() {
+        let (app, _dir) = make_test_app();
+        let user = "u".repeat(30);
+        let tok1 = "a".repeat(30);
+        let tok2 = "b".repeat(30);
+
+        // Blank user_key when nothing is stored yet must fail.
+        let missing_user = dispatch_request(
+            &app,
+            IpcRequest::PushoverSet {
+                user_key: "".into(),
+                application_token: tok1.clone(),
+            },
+        );
+        assert!(!missing_user.ok);
+
+        // Storing valid keys succeeds (StubTransport returns {"status":1}).
+        let saved = dispatch_request(
+            &app,
+            IpcRequest::PushoverSet {
+                user_key: user.clone(),
+                application_token: tok1,
+            },
+        );
+        assert!(saved.ok, "{:?}", saved.error);
+
+        // Updating with blank user_key preserves the stored user key and updates only the token.
+        let updated = dispatch_request(
+            &app,
+            IpcRequest::PushoverSet {
+                user_key: "".into(),
+                application_token: tok2.clone(),
+            },
+        );
+        assert!(updated.ok, "{:?}", updated.error);
+        let stored = PushoverCredentials::load(
+            &*app.secrets,
+            &app.engine.config().pushover_credential_target,
+        )
+        .unwrap();
+        assert_eq!(stored.user_key(), user);
+        app.engine.stop();
+    }
+
+    #[test]
+    fn ipc_webhook_lifecycle_stores_and_cleans_up_secret() {
+        let (app, _dir) = make_test_app();
+
+        let add = dispatch_request(
+            &app,
+            IpcRequest::WebhookAdd {
+                name: "guard".into(),
+                url: "http://192.0.2.30:38471".into(),
+                kind: WebhookKind::Catguard,
+                source_id: "cat-desk-detector".into(),
+                ttl_seconds: 300,
+                secret: Some("top-secret-hmac".into()),
+            },
+        );
+        assert!(add.ok, "{:?}", add.error);
+
+        let list = dispatch_request(&app, IpcRequest::WebhookList);
+        assert!(list.ok);
+        assert_eq!(list.data.unwrap().as_array().unwrap().len(), 1);
+
+        let test = dispatch_request(&app, IpcRequest::WebhookTest { name: "guard".into() });
+        assert!(test.ok, "{:?}", test.error);
+
+        let remove = dispatch_request(&app, IpcRequest::WebhookRemove { name: "guard".into() });
+        assert!(remove.ok, "{:?}", remove.error);
+        assert!(app.engine.config().webhooks.is_empty());
+        assert_eq!(
+            app.secrets
+                .read_plain_utf16("CatDeskDetector/webhooks/guard")
+                .unwrap(),
+            None
+        );
+
+        let remove_missing =
+            dispatch_request(&app, IpcRequest::WebhookRemove { name: "guard".into() });
+        assert!(!remove_missing.ok);
+        app.engine.stop();
+    }
+
+    #[test]
+    fn ipc_auth_commands_manage_password_and_sessions() {
+        let (app, _dir) = make_test_app();
+
+        let st0 = dispatch_request(&app, IpcRequest::AuthStatus);
+        assert!(st0.ok);
+        assert_eq!(st0.data.unwrap()["configured"], false);
+
+        let set = dispatch_request(
+            &app,
+            IpcRequest::AuthSetPassword {
+                password: "correct horse battery".into(),
+            },
+        );
+        assert!(set.ok, "{:?}", set.error);
+        let token = app.auth.login("correct horse battery", "127.0.0.1").unwrap();
+        assert!(app.auth.verify_token(&token));
+
+        let logout = dispatch_request(&app, IpcRequest::AuthLogoutAll);
+        assert!(logout.ok);
+        assert!(!app.auth.verify_token(&token));
+
+        let reset = dispatch_request(&app, IpcRequest::AuthResetPassword);
+        assert!(reset.ok);
+        assert!(!app.auth.is_configured().unwrap());
+        app.engine.stop();
+    }
+}

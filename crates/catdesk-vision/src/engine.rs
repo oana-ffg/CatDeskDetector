@@ -126,7 +126,7 @@ struct ShadowQueues {
 
 struct SharedState {
     config: DetectorConfig,
-    masks: DeskMasks,
+    masks: Arc<DeskMasks>,
     state_machine: DeskPresenceStateMachine,
     paused: bool,
     preview_mask_monitors: bool,
@@ -217,7 +217,11 @@ impl DetectorEngine {
             }
         }
 
-        let masks = DeskMasks::from_config(&config, config.camera_width, config.camera_height);
+        let masks = Arc::new(DeskMasks::from_config(
+            &config,
+            config.camera_width,
+            config.camera_height,
+        ));
         let mut state_machine = DeskPresenceStateMachine::new(
             config.enter_confidence,
             config.stay_confidence,
@@ -387,7 +391,11 @@ impl DetectorEngine {
         next.validate().map_err(|e| e.to_string())?;
 
         // Build masks before writing to disk so invalid geometry never persists
-        let masks = DeskMasks::from_config(&next, next.camera_width, next.camera_height);
+        let masks = Arc::new(DeskMasks::from_config(
+            &next,
+            next.camera_width,
+            next.camera_height,
+        ));
         save_config(&next, &self.config_path).map_err(|e| e.to_string())?;
 
         self.dispatcher.update_config(next.clone());
@@ -656,7 +664,12 @@ impl DetectorEngine {
 
         let (cfg, masks, primary_state) = {
             let st = self.shared.read().unwrap_or_else(|e| e.into_inner());
-            (st.config.clone(), st.masks.clone(), st.state_machine.state())
+            let masks = if st.masks.width == frame.width && st.masks.height == frame.height {
+                Arc::clone(&st.masks)
+            } else {
+                Arc::new(DeskMasks::from_config(&st.config, frame.width, frame.height))
+            };
+            (st.config.clone(), masks, st.state_machine.state())
         };
 
         let crop = cfg.use_inference_crop.then_some(&cfg.inference_crop);
@@ -977,9 +990,9 @@ impl DetectorEngine {
                 let masks = {
                     let st = self.shared.read().unwrap_or_else(|e| e.into_inner());
                     if st.masks.width == frame.width && st.masks.height == frame.height {
-                        st.masks.clone()
+                        Arc::clone(&st.masks)
                     } else {
-                        DeskMasks::from_config(&cfg, frame.width, frame.height)
+                        Arc::new(DeskMasks::from_config(&cfg, frame.width, frame.height))
                     }
                 };
 
@@ -1226,8 +1239,21 @@ impl DetectorEngine {
             };
 
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let cfg = self.config();
-                let masks = DeskMasks::from_config(&cfg, job.frame.width, job.frame.height);
+                let (cfg, masks) = {
+                    let st = self.shared.read().unwrap_or_else(|e| e.into_inner());
+                    let masks =
+                        if st.masks.width == job.frame.width && st.masks.height == job.frame.height
+                        {
+                            Arc::clone(&st.masks)
+                        } else {
+                            Arc::new(DeskMasks::from_config(
+                                &st.config,
+                                job.frame.width,
+                                job.frame.height,
+                            ))
+                        };
+                    (st.config.clone(), masks)
+                };
                 let crop = cfg.use_inference_crop.then_some(&cfg.inference_crop);
                 let crop_bottom = crop.map(|c| c.y2);
 
