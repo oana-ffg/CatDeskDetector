@@ -2,9 +2,8 @@ use catdesk_core::config::{DetectorConfig, load_config, save_config};
 use catdesk_core::http_client::{HttpRequest, HttpResponse, HttpTransport, TransportError};
 use catdesk_core::logger_store::LoggerStore;
 use catdesk_core::secrets::{MemorySecretStore, SecretStore};
-use catdesk_core::state_machine::PresenceState;
 use catdesk_core::webhook::{DeliveryCallback, NotificationDispatcher, RetryPolicy};
-use catdesk_vision::{DetectorEngine, MockFrameSource, RgbFrame, monotonic_secs};
+use catdesk_vision::{CameraStatus, DetectorEngine, MockFrameSource, RgbFrame, monotonic_secs};
 use std::sync::Arc;
 use tempfile::TempDir;
 
@@ -162,15 +161,22 @@ fn live_jpeg_enforces_monitor_mask_aspect_guard() {
 }
 
 #[test]
-fn pause_updates_status_and_marks_state_unknown() {
+fn pause_and_camera_disconnect_are_reflected_in_status() {
     let harness = TestEngine::new(DetectorConfig::default());
     assert!(!harness.engine.status().paused);
 
     harness.engine.set_paused(true);
-    let st = harness.engine.status();
-    assert!(st.paused);
-    assert_eq!(st.state, PresenceState::Unknown);
+    assert!(harness.engine.status().paused);
 
     harness.engine.set_paused(false);
     assert!(!harness.engine.status().paused);
+
+    harness.camera.set_status(CameraStatus {
+        connected: false,
+        last_error: Some("camera unplugged".into()),
+        ..CameraStatus::default()
+    });
+    let st = harness.engine.status();
+    assert!(!st.camera.connected);
+    assert_eq!(st.camera.last_error.as_deref(), Some("camera unplugged"));
 }

@@ -637,6 +637,12 @@ mod tests {
         )
         .unwrap();
         assert_eq!(stored.user_key(), user);
+        let raw_json = app
+            .secrets
+            .read_plain_utf16(&app.engine.config().pushover_credential_target)
+            .unwrap()
+            .unwrap();
+        assert!(raw_json.contains(&tok2), "expected updated token in store");
         app.engine.stop();
     }
 
@@ -656,6 +662,13 @@ mod tests {
             },
         );
         assert!(add.ok, "{:?}", add.error);
+        assert_eq!(
+            app.secrets
+                .read_plain_utf16("CatDeskDetector/webhooks/guard")
+                .unwrap()
+                .as_deref(),
+            Some("top-secret-hmac")
+        );
 
         let list = dispatch_request(&app, IpcRequest::WebhookList);
         assert!(list.ok);

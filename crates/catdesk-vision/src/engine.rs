@@ -662,15 +662,14 @@ impl DetectorEngine {
             return Err(format!("Camera frame is stale ({age:.1}s old)"));
         }
 
-        let (cfg, masks, primary_state) = {
+        let (cfg, cached_masks, primary_state) = {
             let st = self.shared.read().unwrap_or_else(|e| e.into_inner());
-            let masks = if st.masks.width == frame.width && st.masks.height == frame.height {
-                Arc::clone(&st.masks)
-            } else {
-                Arc::new(DeskMasks::from_config(&st.config, frame.width, frame.height))
-            };
+            let masks = (st.masks.width == frame.width && st.masks.height == frame.height)
+                .then(|| Arc::clone(&st.masks));
             (st.config.clone(), masks, st.state_machine.state())
         };
+        let masks = cached_masks
+            .unwrap_or_else(|| Arc::new(DeskMasks::from_config(&cfg, frame.width, frame.height)));
 
         let crop = cfg.use_inference_crop.then_some(&cfg.inference_crop);
         let crop_bottom = crop.map(|c| c.y2);
@@ -987,14 +986,14 @@ impl DetectorEngine {
                 }
                 last_processed_mono = Some(frame.captured_mono_secs);
 
-                let masks = {
+                let cached_masks = {
                     let st = self.shared.read().unwrap_or_else(|e| e.into_inner());
-                    if st.masks.width == frame.width && st.masks.height == frame.height {
-                        Arc::clone(&st.masks)
-                    } else {
-                        Arc::new(DeskMasks::from_config(&cfg, frame.width, frame.height))
-                    }
+                    (st.masks.width == frame.width && st.masks.height == frame.height)
+                        .then(|| Arc::clone(&st.masks))
                 };
+                let masks = cached_masks.unwrap_or_else(|| {
+                    Arc::new(DeskMasks::from_config(&cfg, frame.width, frame.height))
+                });
 
                 let curr_gray = to_grayscale(&frame);
                 let motion_score = match &prev_gray {
@@ -1239,21 +1238,20 @@ impl DetectorEngine {
             };
 
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let (cfg, masks) = {
+                let (cfg, cached_masks) = {
                     let st = self.shared.read().unwrap_or_else(|e| e.into_inner());
-                    let masks =
-                        if st.masks.width == job.frame.width && st.masks.height == job.frame.height
-                        {
-                            Arc::clone(&st.masks)
-                        } else {
-                            Arc::new(DeskMasks::from_config(
-                                &st.config,
-                                job.frame.width,
-                                job.frame.height,
-                            ))
-                        };
+                    let masks = (st.masks.width == job.frame.width
+                        && st.masks.height == job.frame.height)
+                        .then(|| Arc::clone(&st.masks));
                     (st.config.clone(), masks)
                 };
+                let masks = cached_masks.unwrap_or_else(|| {
+                    Arc::new(DeskMasks::from_config(
+                        &cfg,
+                        job.frame.width,
+                        job.frame.height,
+                    ))
+                });
                 let crop = cfg.use_inference_crop.then_some(&cfg.inference_crop);
                 let crop_bottom = crop.map(|c| c.y2);
 

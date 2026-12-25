@@ -1657,6 +1657,20 @@ pub(crate) mod tests {
         assert_eq!(lan_resp.headers().get("location").unwrap(), "/login");
         assert!(lan_resp.headers().get(SET_COOKIE).is_none());
 
+        // Loopback peer presenting a wrong desktop token must NOT receive the desktop cookie.
+        let wrong_tok = with_peer(
+            HttpRequest::builder()
+                .uri("/?desktop_token=not-the-real-token&tab=lan")
+                .header(HOST, "127.0.0.1:8787")
+                .body(Body::empty())
+                .unwrap(),
+            [127, 0, 0, 1],
+        );
+        let wrong_resp = router.clone().oneshot(wrong_tok).await.unwrap();
+        assert_eq!(wrong_resp.status(), StatusCode::SEE_OTHER);
+        assert_eq!(wrong_resp.headers().get("location").unwrap(), "/login");
+        assert!(wrong_resp.headers().get(SET_COOKIE).is_none());
+
         // Loopback peer presenting the desktop token gets the HttpOnly desktop cookie and tab redirect.
         let local_bootstrap = with_peer(
             HttpRequest::builder()
@@ -1686,23 +1700,40 @@ pub(crate) mod tests {
         let router = build_router(Arc::clone(&app));
         let desktop_cookie = format!("{DESKTOP_COOKIE}={}", app.desktop_token);
 
-        let mut tampered = app.engine.config();
-        tampered.auth_enabled = false;
-        let req = with_peer(
-            HttpRequest::builder()
-                .method(Method::PUT)
-                .uri("/api/config")
-                .header(HOST, "127.0.0.1:8787")
-                .header(COOKIE, &desktop_cookie)
-                .header(CONTENT_TYPE, "application/json")
-                .body(Body::from(serde_json::to_vec(&tampered).unwrap()))
-                .unwrap(),
-            [127, 0, 0, 1],
-        );
-        assert_eq!(
-            router.clone().oneshot(req).await.unwrap().status(),
-            StatusCode::FORBIDDEN
-        );
+        type ConfigMutator = fn(&mut DetectorConfig);
+        let mutations: [(&str, ConfigMutator); 7] = [
+            ("auth_enabled", |c| c.auth_enabled = false),
+            ("auth_credential_target", |c| {
+                c.auth_credential_target = "Other.Auth".into();
+            }),
+            ("host", |c| c.host = "0.0.0.0".into()),
+            ("allowed_hosts", |c| c.allowed_hosts.push("evil.test".into())),
+            ("lan_enabled", |c| c.lan_enabled = true),
+            ("port", |c| c.port = 9999),
+            ("pushover_credential_target", |c| {
+                c.pushover_credential_target = "Other.Pushover".into();
+            }),
+        ];
+        for (field, mutate) in mutations {
+            let mut tampered = app.engine.config();
+            mutate(&mut tampered);
+            let req = with_peer(
+                HttpRequest::builder()
+                    .method(Method::PUT)
+                    .uri("/api/config")
+                    .header(HOST, "127.0.0.1:8787")
+                    .header(COOKIE, &desktop_cookie)
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::to_vec(&tampered).unwrap()))
+                    .unwrap(),
+                [127, 0, 0, 1],
+            );
+            assert_eq!(
+                router.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::FORBIDDEN,
+                "PUT /api/config must reject changing {field}"
+            );
+        }
         assert!(app.engine.config().auth_enabled);
 
         // Non-security tuning updates through PUT /api/config still succeed.
@@ -1733,7 +1764,23 @@ pub(crate) mod tests {
         let router = build_router(Arc::clone(&app));
         let desktop_cookie = format!("{DESKTOP_COOKIE}={}", app.desktop_token);
 
-        // PUT /api/zone updates the polygon and rejects invalid polygons.
+        // PUT /api/zone rejects invalid polygons (422) and accepts valid ones (200).
+        let bad_zone_req = with_peer(
+            HttpRequest::builder()
+                .method(Method::PUT)
+                .uri("/api/zone")
+                .header(HOST, "127.0.0.1:8787")
+                .header(COOKIE, &desktop_cookie)
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"points":[[0.1,0.2],[0.8,0.2]]}"#))
+                .unwrap(),
+            [127, 0, 0, 1],
+        );
+        assert_eq!(
+            router.clone().oneshot(bad_zone_req).await.unwrap().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+
         let zone_req = with_peer(
             HttpRequest::builder()
                 .method(Method::PUT)
