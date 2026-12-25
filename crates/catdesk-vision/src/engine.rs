@@ -1441,6 +1441,23 @@ impl SnapshotCooldowns {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::camera::MockFrameSource;
+    use catdesk_core::config::{RectNorm, save_config};
+    use catdesk_core::http_client::{HttpRequest, HttpResponse, HttpTransport, TransportError};
+    use catdesk_core::secrets::{MemorySecretStore, SecretStore};
+    use catdesk_core::webhook::{DeliveryCallback, RetryPolicy};
+    use tempfile::TempDir;
+
+    struct DummyTransport;
+    impl HttpTransport for DummyTransport {
+        fn send(&self, _request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+            Ok(HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: b"{}".to_vec(),
+            })
+        }
+    }
 
     #[test]
     fn snapshot_cooldowns_allow_first_capture_right_after_startup() {
@@ -1458,5 +1475,102 @@ mod tests {
         // Once elapsed -> allowed again.
         assert!(cooldowns.should_save(false, PresenceState::Clear, false, true, true, 21.0, &cfg));
         assert!(cooldowns.should_save(false, PresenceState::Clear, false, false, true, 31.0, &cfg));
+    }
+
+    #[test]
+    fn clean_snapshots_mask_monitors_without_stamping_status_badge() {
+        let dir = TempDir::new().unwrap();
+        let data_dir = dir.path().join("data");
+        let models_dir = dir.path().join("models");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&models_dir).unwrap();
+
+        let cfg = DetectorConfig {
+            camera_width: 640,
+            camera_height: 360,
+            mask_monitors: true,
+            privacy_masks: vec![RectNorm {
+                name: "screen".into(),
+                x1: 0.5,
+                y1: 0.5,
+                x2: 0.9,
+                y2: 0.9,
+            }],
+            ..DetectorConfig::default()
+        };
+        let cfg_path = data_dir.join("config.json");
+        save_config(&cfg, &cfg_path).unwrap();
+
+        let logger = Arc::new(LoggerStore::open(&data_dir).unwrap());
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let transport: Arc<dyn HttpTransport> = Arc::new(DummyTransport);
+        let on_delivery: DeliveryCallback = Arc::new(|_, _| {});
+        let dispatcher = Arc::new(NotificationDispatcher::new(
+            cfg.clone(),
+            secrets,
+            transport,
+            RetryPolicy::default(),
+            on_delivery,
+        ));
+        let camera = Arc::new(MockFrameSource::new());
+        let engine = DetectorEngine::start_with_camera(
+            cfg.clone(),
+            cfg_path,
+            &models_dir,
+            camera.clone(),
+            logger,
+            dispatcher,
+        )
+        .unwrap();
+
+        let frame = RgbFrame::new(640, 360, vec![100; 640 * 360 * 3]).unwrap();
+        camera.push_frame(frame.clone());
+
+        // 1. save_direct_snapshot(annotated = false) must mask monitors without a status badge.
+        let out = dir.path().join("clean.jpg");
+        engine.save_direct_snapshot(&out, false).unwrap();
+        let decoded = image::load_from_memory(&std::fs::read(&out).unwrap())
+            .unwrap()
+            .to_rgb8();
+        let masked_px = decoded.get_pixel(450, 250).0;
+        assert!(
+            masked_px.iter().all(|&c| c < 40),
+            "expected privacy-masked dark pixel, got {masked_px:?}"
+        );
+        for y in 6..24 {
+            for x in 6..60 {
+                let px = decoded.get_pixel(x, y).0;
+                assert!(
+                    px.iter().all(|&c| c.abs_diff(100) <= 8),
+                    "unexpected badge pixel {px:?} at ({x}, {y}) in save_direct_snapshot"
+                );
+            }
+        }
+
+        // 2. render_snapshot_pair clean JPEG must also have no badge even during CatOnDesk,
+        //    while its annotated pair DOES render the red CAT ON DESK badge.
+        let (annot_jpg, clean_jpg) = engine
+            .render_snapshot_pair(&frame, &cfg, &[], PresenceState::CatOnDesk)
+            .unwrap()
+            .unwrap();
+        let clean_img = image::load_from_memory(&clean_jpg).unwrap().to_rgb8();
+        assert!(clean_img.get_pixel(450, 250).0.iter().all(|&c| c < 40));
+        for y in 6..24 {
+            for x in 6..60 {
+                let px = clean_img.get_pixel(x, y).0;
+                assert!(
+                    px.iter().all(|&c| c.abs_diff(100) <= 8),
+                    "unexpected badge pixel {px:?} at ({x}, {y}) in render_snapshot_pair clean"
+                );
+            }
+        }
+        let annot_img = image::load_from_memory(&annot_jpg).unwrap().to_rgb8();
+        let badge_px = annot_img.get_pixel(7, 7).0;
+        assert!(
+            badge_px[0] > 180 && badge_px[1] < 100,
+            "expected red CAT ON DESK badge in annotated snapshot, got {badge_px:?}"
+        );
+
+        engine.stop();
     }
 }

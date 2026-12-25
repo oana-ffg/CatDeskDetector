@@ -46,8 +46,14 @@
       const btn = document.getElementById("submitBtn");
       try {
         const res = await fetch("/api/auth/status");
-        if (!res.ok) throw new Error("HTTP " + res.status);
-        const st = await res.json();
+        const st = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          document.getElementById("subtitle").textContent = st.detail
+            ? "Web login credential error."
+            : "Could not reach CatDeskDetector.";
+          showErr(st.detail || ("Connection error: HTTP " + res.status));
+          return;
+        }
         if (st.authenticated) { window.location.replace("/"); return; }
         if (!st.configured) {
           mode = "setup";

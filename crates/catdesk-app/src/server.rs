@@ -192,35 +192,35 @@ impl AppShared {
     }
 
     pub fn remove_webhook(&self, name: &str) -> Result<Vec<WebhookTarget>, RemoveWebhookError> {
-        let mut removed: Option<WebhookTarget> = None;
+        let mut not_found = false;
         let saved = self
             .engine
             .try_update_config(|cfg| {
                 let Some(pos) = cfg.webhooks.iter().position(|h| h.name == name) else {
-                    return Err("NOT_FOUND".into());
+                    not_found = true;
+                    return Err("webhook not found".into());
                 };
-                removed = Some(cfg.webhooks.remove(pos));
+                let secret_target = cfg.webhooks[pos].effective_secret_target();
+                // Delete the secret before removing from config so a credential-store
+                // failure keeps the webhook in config and allows retrying removal.
+                self.secrets.delete(&secret_target).map_err(|e| {
+                    tracing::error!(
+                        %e,
+                        webhook = name,
+                        "Failed deleting webhook secret; keeping webhook in config for retry"
+                    );
+                    format!("Failed deleting stored secret: {e}")
+                })?;
+                cfg.webhooks.remove(pos);
                 Ok(())
             })
             .map_err(|e| {
-                if e == "NOT_FOUND" {
+                if not_found {
                     RemoveWebhookError::NotFound
                 } else {
                     RemoveWebhookError::Other(e)
                 }
             })?;
-        if let Some(hook) = removed
-            && let Err(e) = self.secrets.delete(&hook.effective_secret_target())
-        {
-            tracing::error!(
-                %e,
-                webhook = name,
-                "Webhook removed from config but failed deleting its secret"
-            );
-            return Err(RemoveWebhookError::Other(format!(
-                "Webhook removed from config, but failed deleting stored secret: {e}"
-            )));
-        }
         Ok(saved.webhooks)
     }
 }
@@ -1676,7 +1676,8 @@ mod tests {
             Some("my-secret")
         );
 
-        // Secret deletion failure during removal must be surfaced, not silently swallowed.
+        // Secret deletion failure during removal must be surfaced AND keep the webhook
+        // in config so the user can retry removal cleanly.
         let remove = dispatch_request(&app, IpcRequest::WebhookRemove { name: "guard".into() });
         assert!(!remove.ok);
         assert!(
@@ -1687,8 +1688,7 @@ mod tests {
             "{:?}",
             remove.error
         );
-        // Config entry was already removed atomically before secret cleanup.
-        assert!(app.engine.config().webhooks.is_empty());
+        assert_eq!(app.engine.config().webhooks.len(), 1);
 
         base_app.engine.stop();
     }

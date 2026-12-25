@@ -661,7 +661,12 @@
 
     async function removeWebhook(name) {
       const res = await apiFetch("/api/webhooks/" + encodeURIComponent(name), { method: "DELETE" });
-      if (!res.ok) { showToast("Remove failed"); return; }
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast("Remove failed: " + formatDetail(data.detail || data.error, res.status));
+        loadConfig();
+        return;
+      }
       showToast("Webhook removed");
       loadConfig();
     }
@@ -829,7 +834,9 @@
         document.getElementById("pushConfiguredPill").textContent = st.pushover_configured ? "Configured" : "Not configured";
         document.getElementById("authStateText").textContent = st.auth_configured
           ? "Password is set in Windows Credential Manager."
-          : "No web password set yet. Set one here (or via `catdesk auth set-password`) before using LAN access.";
+          : (st.errors && st.errors.auth)
+            ? "Stored web password credential is damaged — set a new password below to repair it."
+            : "No web password set yet. Set one here (or via `catdesk auth set-password`) before using LAN access.";
         const setWrap = document.getElementById("setPwWrap");
         const chgWrap = document.getElementById("changePwWrap");
         if (setWrap && chgWrap) {
