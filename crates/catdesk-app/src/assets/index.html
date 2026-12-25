@@ -457,7 +457,10 @@
     <div class="card">
       <h2>
         <span>Recent Snapshots &amp; Calibration Review</span>
-        <button onclick="refreshLogs()">Refresh Gallery</button>
+        <span class="toolbar" style="margin-top:0">
+          <label class="check-row" style="margin:0;font-size:0.8rem;font-weight:400"><input type="checkbox" id="gallerySnapshotsOnly" checked onchange="refreshLogs()" /> Snapshots only</label>
+          <button onclick="refreshLogs()">Refresh Gallery</button>
+        </span>
       </h2>
       <div id="gallery" class="gallery"></div>
     </div>
@@ -904,10 +907,11 @@
 
     async function refreshLogs() {
       try {
+        const snapsOnly = document.getElementById("gallerySnapshotsOnly")?.checked ?? true;
         const [sumRes, evRes, cmpRes] = await Promise.all([
           apiFetch("/api/summary"),
           apiFetch("/api/events?limit=20"),
-          apiFetch("/api/comparisons?limit=36")
+          apiFetch(`/api/comparisons?limit=36&with_snapshots=${snapsOnly ? "true" : "false"}`)
         ]);
         const summary = await sumRes.json();
         const events = await evRes.json();
@@ -939,16 +943,23 @@
         gal.innerHTML = comparisons.length ? comparisons.map(c => {
           const ts = new Date(c.timestamp).toLocaleString();
           const pills = Object.entries(c.models || {}).map(([mn, md]) => {
-            const hit = md.max_desk_cat_conf >= (currentConfig ? currentConfig.enter_confidence : 0.45);
-            return `<span class="pill ${hit ? "hit" : ""}">${escHtml(mn)}: ${Number(md.max_desk_cat_conf).toFixed(2)} (${escHtml(md.latency_ms)}ms)</span>`;
+            const deskConf = Number(md.max_desk_cat_conf || 0);
+            const anyConf = Number(md.max_any_cat_conf || 0);
+            const hit = deskConf >= (currentConfig ? currentConfig.enter_confidence : 0.45);
+            const confText = deskConf === 0 && anyConf > 0
+              ? `0.00 (off-desk ${anyConf.toFixed(2)})`
+              : deskConf.toFixed(2);
+            return `<span class="pill ${hit ? "hit" : ""}">${escHtml(mn)}: ${confText} (${escHtml(md.latency_ms)}ms)</span>`;
           }).join("");
           const dis = c.disagreement ? '<span class="pill disagree">DISAGREE</span>' : "";
           const rev = c.review ? `<span class="pill ${c.review.label === "true_positive" ? "label-tp" : c.review.label === "false_positive" ? "label-fp" : "label-miss"}">${escHtml(c.review.label)}${c.review.note ? ": " + escHtml(c.review.note) : ""}</span>` : "";
           const cid = escHtml(c.id);
           const img = c.snapshot_annotated ? `<img src="/snapshots/${encodeURIComponent(c.snapshot_annotated)}" onclick="window.open('/snapshots/${encodeURIComponent(c.snapshot_annotated)}','_blank')" loading="lazy" />` : "";
           return `<div class="snap-card">${img}<div class="snap-body"><div style="display:flex;justify-content:space-between;color:var(--muted);font-size:0.75rem"><span>${escHtml(c.reason)}</span><span>${escHtml(ts)}</span></div><div class="pills">${pills}${dis}${rev}</div><div class="review-btns"><button class="good" onclick="setReviewLabel('${cid}','true_positive')">Real Cat</button><button class="danger" onclick="setReviewLabel('${cid}','false_positive')">False Positive</button><button class="warn" onclick="setReviewLabel('${cid}','missed_cat')">Missed Cat</button></div></div></div>`;
-        }).join("") : '<div style="color:var(--muted);font-size:0.85rem">No snapshots logged yet.</div>';
-      } catch (e) {}
+        }).join("") : `<div style="color:var(--muted);font-size:0.85rem">${snapsOnly ? "No snapshots logged yet." : "No comparisons logged yet."}</div>`;
+      } catch (e) {
+        showToast("Failed loading logs: " + (e && e.message ? e.message : e), true);
+      }
     }
 
     // --- Interactive Polygon Editor ---
