@@ -8,7 +8,9 @@ use crate::camera::{
 };
 use crate::detector::{InferenceOutput, OnnxCatDetector, VisionDetection};
 use crate::error::VisionError;
-use crate::overlay::{OverlayDetection, OverlayScene, OverlayStatus, encode_jpeg, render_overlay};
+use crate::overlay::{
+    OverlayDetection, OverlayScene, OverlayStatus, encode_jpeg, render_clean, render_overlay,
+};
 use catdesk_core::config::{DetectorConfig, PointNorm, save_config};
 use catdesk_core::geometry::{
     DeskMasks, EvaluatedDetection, RawDetection, SegMask, compute_desk_motion_score,
@@ -609,16 +611,7 @@ impl DetectorEngine {
             };
             render_overlay(&frame, &scene, None).map_err(|e| e.to_string())?
         } else if cfg.mask_monitors && !cfg.privacy_masks.is_empty() {
-            let scene = OverlayScene {
-                desk_polygon: &[],
-                extra_zones: &[],
-                privacy_masks: &cfg.privacy_masks,
-                mask_monitors: true,
-                detections: &[],
-                status: OverlayStatus::Clear,
-                timestamp: "",
-            };
-            render_overlay(&frame, &scene, None).map_err(|e| e.to_string())?
+            render_clean(&frame, &cfg.privacy_masks, true, None).map_err(|e| e.to_string())?
         } else {
             (*frame).clone()
         };
@@ -773,17 +766,13 @@ impl DetectorEngine {
         let annotated_jpg =
             encode_jpeg(&annotated_rgb, SNAPSHOT_JPEG_QUALITY).map_err(|e| e.to_string())?;
 
-        let clean_scene = OverlayScene {
-            desk_polygon: &[],
-            extra_zones: &[],
-            privacy_masks: &cfg.privacy_masks,
-            mask_monitors: cfg.mask_monitors,
-            detections: &[],
-            status: OverlayStatus::Clear,
-            timestamp: "",
-        };
-        let clean_rgb = render_overlay(frame, &clean_scene, Some(SNAPSHOT_MAX_WIDTH))
-            .map_err(|e| e.to_string())?;
+        let clean_rgb = render_clean(
+            frame,
+            &cfg.privacy_masks,
+            cfg.mask_monitors,
+            Some(SNAPSHOT_MAX_WIDTH),
+        )
+        .map_err(|e| e.to_string())?;
         let clean_jpg =
             encode_jpeg(&clean_rgb, SNAPSHOT_JPEG_QUALITY).map_err(|e| e.to_string())?;
 
@@ -890,7 +879,7 @@ impl DetectorEngine {
     fn primary_loop(self: Arc<Self>) {
         let mut prev_gray: Option<(u32, u32, Vec<u8>)> = None;
         let mut last_processed_mono: Option<f64> = None;
-        let mut last_shadow_enqueue = 0.0f64;
+        let mut last_shadow_enqueue: Option<f64> = None;
         let mut consecutive_primary_errors: u32 = 0;
         let mut primary_panic_active = false;
         let mut camera_alert_active = false;
@@ -1103,14 +1092,15 @@ impl DetectorEngine {
 
                 let is_transition = transition.is_some();
                 let should_shadow = is_transition
-                    || ((now_mono - last_shadow_enqueue) >= cfg.shadow_eval_min_interval_seconds
+                    || (last_shadow_enqueue
+                        .is_none_or(|prev| (now_mono - prev) >= cfg.shadow_eval_min_interval_seconds)
                         && (motion_score >= cfg.motion_threshold
                             || primary_comp.max_any_cat_conf >= 0.15
                             || current_state == PresenceState::CatOnDesk));
 
                 if should_shadow {
                     if !is_transition {
-                        last_shadow_enqueue = now_mono;
+                        last_shadow_enqueue = Some(now_mono);
                     }
                     let reason = transition
                         .as_ref()
@@ -1200,9 +1190,7 @@ impl DetectorEngine {
     }
 
     fn shadow_loop(self: Arc<Self>) {
-        let mut last_snapshot_mono = 0.0f64;
-        let mut last_disagreement_mono = 0.0f64;
-        let mut last_steady_mono = 0.0f64;
+        let mut cooldowns = SnapshotCooldowns::default();
         let mut last_verdict_sig: Option<Vec<bool>> = None;
         let mut shadow_err_counts: BTreeMap<String, u32> = BTreeMap::new();
         let mut shadow_panic_active = false;
@@ -1299,17 +1287,15 @@ impl DetectorEngine {
                 let disagreement = any_hit && hits.iter().any(|&h| !h);
                 let verdict_unchanged = last_verdict_sig.as_ref() == Some(&hits);
 
-                let save_snapshot = if job.force_snapshot {
-                    true
-                } else if job.primary_state == PresenceState::CatOnDesk && verdict_unchanged {
-                    now - last_steady_mono >= cfg.steady_cat_heartbeat_seconds
-                } else if disagreement {
-                    now - last_disagreement_mono >= cfg.disagreement_cooldown_seconds
-                } else if any_suspect {
-                    now - last_snapshot_mono >= cfg.snapshot_cooldown_seconds
-                } else {
-                    false
-                };
+                let save_snapshot = cooldowns.should_save(
+                    job.force_snapshot,
+                    job.primary_state,
+                    verdict_unchanged,
+                    disagreement,
+                    any_suspect,
+                    now,
+                    &cfg,
+                );
 
                 let reason = if job.force_snapshot {
                     job.reason.as_str()
@@ -1329,13 +1315,7 @@ impl DetectorEngine {
                         job.primary_state,
                     ) {
                         Ok(imgs) => {
-                            last_snapshot_mono = now;
-                            if disagreement {
-                                last_disagreement_mono = now;
-                            }
-                            if job.primary_state == PresenceState::CatOnDesk {
-                                last_steady_mono = now;
-                            }
+                            cooldowns.record(now, disagreement, job.primary_state);
                             imgs
                         }
                         Err(err) => {
@@ -1409,5 +1389,188 @@ impl DetectorEngine {
                 );
             }
         }
+    }
+}
+
+#[derive(Default)]
+struct SnapshotCooldowns {
+    last_snapshot: Option<f64>,
+    last_disagreement: Option<f64>,
+    last_steady: Option<f64>,
+}
+
+impl SnapshotCooldowns {
+    #[allow(clippy::too_many_arguments)]
+    fn should_save(
+        &self,
+        force_snapshot: bool,
+        primary_state: PresenceState,
+        verdict_unchanged: bool,
+        disagreement: bool,
+        any_suspect: bool,
+        now: f64,
+        cfg: &DetectorConfig,
+    ) -> bool {
+        if force_snapshot {
+            true
+        } else if primary_state == PresenceState::CatOnDesk && verdict_unchanged {
+            self.last_steady
+                .is_none_or(|t| now - t >= cfg.steady_cat_heartbeat_seconds)
+        } else if disagreement {
+            self.last_disagreement
+                .is_none_or(|t| now - t >= cfg.disagreement_cooldown_seconds)
+        } else if any_suspect {
+            self.last_snapshot
+                .is_none_or(|t| now - t >= cfg.snapshot_cooldown_seconds)
+        } else {
+            false
+        }
+    }
+
+    fn record(&mut self, now: f64, disagreement: bool, primary_state: PresenceState) {
+        self.last_snapshot = Some(now);
+        if disagreement {
+            self.last_disagreement = Some(now);
+        }
+        if primary_state == PresenceState::CatOnDesk {
+            self.last_steady = Some(now);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::camera::MockFrameSource;
+    use catdesk_core::config::{RectNorm, save_config};
+    use catdesk_core::http_client::{HttpRequest, HttpResponse, HttpTransport, TransportError};
+    use catdesk_core::secrets::{MemorySecretStore, SecretStore};
+    use catdesk_core::webhook::{DeliveryCallback, RetryPolicy};
+    use tempfile::TempDir;
+
+    struct DummyTransport;
+    impl HttpTransport for DummyTransport {
+        fn send(&self, _request: &HttpRequest) -> Result<HttpResponse, TransportError> {
+            Ok(HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: b"{}".to_vec(),
+            })
+        }
+    }
+
+    #[test]
+    fn snapshot_cooldowns_allow_first_capture_right_after_startup() {
+        let cfg = DetectorConfig::default();
+        let mut cooldowns = SnapshotCooldowns::default();
+
+        // Immediately after startup (t = 1.0s < 20s/30s cooldowns), first suspect or disagreement saves.
+        assert!(cooldowns.should_save(false, PresenceState::Clear, false, true, true, 1.0, &cfg));
+        assert!(cooldowns.should_save(false, PresenceState::Clear, false, false, true, 1.0, &cfg));
+
+        cooldowns.record(1.0, true, PresenceState::Clear);
+        // Within cooldown window -> suppressed.
+        assert!(!cooldowns.should_save(false, PresenceState::Clear, false, true, true, 10.0, &cfg));
+        assert!(!cooldowns.should_save(false, PresenceState::Clear, false, false, true, 20.0, &cfg));
+        // Once elapsed -> allowed again.
+        assert!(cooldowns.should_save(false, PresenceState::Clear, false, true, true, 21.0, &cfg));
+        assert!(cooldowns.should_save(false, PresenceState::Clear, false, false, true, 31.0, &cfg));
+    }
+
+    #[test]
+    fn clean_snapshots_mask_monitors_without_stamping_status_badge() {
+        let dir = TempDir::new().unwrap();
+        let data_dir = dir.path().join("data");
+        let models_dir = dir.path().join("models");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&models_dir).unwrap();
+
+        let cfg = DetectorConfig {
+            camera_width: 640,
+            camera_height: 360,
+            mask_monitors: true,
+            privacy_masks: vec![RectNorm {
+                name: "screen".into(),
+                x1: 0.5,
+                y1: 0.5,
+                x2: 0.9,
+                y2: 0.9,
+            }],
+            ..DetectorConfig::default()
+        };
+        let cfg_path = data_dir.join("config.json");
+        save_config(&cfg, &cfg_path).unwrap();
+
+        let logger = Arc::new(LoggerStore::open(&data_dir).unwrap());
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let transport: Arc<dyn HttpTransport> = Arc::new(DummyTransport);
+        let on_delivery: DeliveryCallback = Arc::new(|_, _| {});
+        let dispatcher = Arc::new(NotificationDispatcher::new(
+            cfg.clone(),
+            secrets,
+            transport,
+            RetryPolicy::default(),
+            on_delivery,
+        ));
+        let camera = Arc::new(MockFrameSource::new());
+        let engine = DetectorEngine::start_with_camera(
+            cfg.clone(),
+            cfg_path,
+            &models_dir,
+            camera.clone(),
+            logger,
+            dispatcher,
+        )
+        .unwrap();
+
+        let frame = RgbFrame::new(640, 360, vec![100; 640 * 360 * 3]).unwrap();
+        camera.push_frame(frame.clone());
+
+        // 1. save_direct_snapshot(annotated = false) must mask monitors without a status badge.
+        let out = dir.path().join("clean.jpg");
+        engine.save_direct_snapshot(&out, false).unwrap();
+        let decoded = image::load_from_memory(&std::fs::read(&out).unwrap())
+            .unwrap()
+            .to_rgb8();
+        let masked_px = decoded.get_pixel(450, 250).0;
+        assert!(
+            masked_px.iter().all(|&c| c < 40),
+            "expected privacy-masked dark pixel, got {masked_px:?}"
+        );
+        for y in 6..24 {
+            for x in 6..60 {
+                let px = decoded.get_pixel(x, y).0;
+                assert!(
+                    px.iter().all(|&c| c.abs_diff(100) <= 8),
+                    "unexpected badge pixel {px:?} at ({x}, {y}) in save_direct_snapshot"
+                );
+            }
+        }
+
+        // 2. render_snapshot_pair clean JPEG must also have no badge even during CatOnDesk,
+        //    while its annotated pair DOES render the red CAT ON DESK badge.
+        let (annot_jpg, clean_jpg) = engine
+            .render_snapshot_pair(&frame, &cfg, &[], PresenceState::CatOnDesk)
+            .unwrap()
+            .unwrap();
+        let clean_img = image::load_from_memory(&clean_jpg).unwrap().to_rgb8();
+        assert!(clean_img.get_pixel(450, 250).0.iter().all(|&c| c < 40));
+        for y in 6..24 {
+            for x in 6..60 {
+                let px = clean_img.get_pixel(x, y).0;
+                assert!(
+                    px.iter().all(|&c| c.abs_diff(100) <= 8),
+                    "unexpected badge pixel {px:?} at ({x}, {y}) in render_snapshot_pair clean"
+                );
+            }
+        }
+        let annot_img = image::load_from_memory(&annot_jpg).unwrap().to_rgb8();
+        let badge_px = annot_img.get_pixel(7, 7).0;
+        assert!(
+            badge_px[0] > 180 && badge_px[1] < 100,
+            "expected red CAT ON DESK badge in annotated snapshot, got {badge_px:?}"
+        );
+
+        engine.stop();
     }
 }

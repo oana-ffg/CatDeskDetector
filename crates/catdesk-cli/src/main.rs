@@ -346,27 +346,25 @@ fn main() -> ExitCode {
                 secret_stdin,
             } => {
                 let secret = if secret_stdin {
-                    match read_stdin_trimmed() {
-                        Ok(s) if !s.is_empty() => Some(s),
-                        Ok(_) => {
-                            eprintln!("Error: --secret-stdin was set but stdin was empty");
-                            return ExitCode::FAILURE;
+                    read_stdin_trimmed().and_then(|s| {
+                        if s.is_empty() {
+                            Err("--secret-stdin was set but stdin was empty".into())
+                        } else {
+                            Ok(Some(s))
                         }
-                        Err(e) => {
-                            eprintln!("Error: {e}");
-                            return ExitCode::FAILURE;
-                        }
-                    }
+                    })
                 } else {
-                    None
+                    Ok(None)
                 };
-                send_ipc(&IpcRequest::WebhookAdd {
-                    name,
-                    url,
-                    kind: kind.into(),
-                    source_id,
-                    ttl_seconds,
-                    secret,
+                secret.and_then(|secret| {
+                    send_ipc(&IpcRequest::WebhookAdd {
+                        name,
+                        url,
+                        kind: kind.into(),
+                        source_id,
+                        ttl_seconds,
+                        secret,
+                    })
                 })
             }
             WebhookAction::Remove { name } => send_ipc(&IpcRequest::WebhookRemove { name }),

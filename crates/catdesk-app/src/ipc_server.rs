@@ -8,7 +8,7 @@
 //! - `PIPE_REJECT_REMOTE_CLIENTS` so SMB/network peers are rejected.
 //! - Bounded concurrent clients (16) and bounded request size (64 KiB).
 
-use crate::server::AppShared;
+use crate::server::{AppShared, RemoveWebhookError};
 use crate::window::UiCommand;
 use catdesk_core::config::WebhookTarget;
 use catdesk_core::ipc::{IpcRequest, IpcResponse, PIPE_NAME};
@@ -201,7 +201,7 @@ fn handle_client(app: Arc<AppShared>, pipe: File) {
         Ok(_) => {}
     }
 
-    let trimmed = line.trim().trim_start_matches('\u{FEFF}');
+    let trimmed = line.trim_start_matches('\u{FEFF}').trim();
     if trimmed.is_empty() {
         return;
     }
@@ -258,8 +258,8 @@ pub fn dispatch_request(app: &AppShared, req: IpcRequest) -> IpcResponse {
             application_token,
         } => {
             let cfg = app.engine.config();
-            let user_clean = user_key.trim().trim_start_matches('\u{FEFF}');
-            let token_clean = application_token.trim().trim_start_matches('\u{FEFF}');
+            let user_clean = user_key.trim_start_matches('\u{FEFF}').trim();
+            let token_clean = application_token.trim_start_matches('\u{FEFF}').trim();
             let resolved_user = if user_clean.is_empty() {
                 match PushoverCredentials::load(&*app.secrets, &cfg.pushover_credential_target) {
                     Ok(existing) => existing.user_key().to_string(),
@@ -326,13 +326,15 @@ pub fn dispatch_request(app: &AppShared, req: IpcRequest) -> IpcResponse {
                 return IpcResponse::err(e.to_string());
             }
             if let Some(sec) = secret {
-                let sec_clean = sec.trim().trim_start_matches('\u{FEFF}');
-                if let Err(e) = app.secrets.write_plain_utf16(
-                    &target.effective_secret_target(),
-                    "CatDeskDetector Webhook",
-                    "HMAC shared secret for CatDeskDetector webhook",
-                    sec_clean,
-                ) {
+                let sec_clean = sec.trim_start_matches('\u{FEFF}').trim();
+                if !sec_clean.is_empty()
+                    && let Err(e) = app.secrets.write_plain_utf16(
+                        &target.effective_secret_target(),
+                        "CatDeskDetector Webhook",
+                        "HMAC shared secret for CatDeskDetector webhook",
+                        sec_clean,
+                    )
+                {
                     return IpcResponse::err(format!("Failed storing webhook secret: {e}"));
                 }
             }
@@ -344,24 +346,13 @@ pub fn dispatch_request(app: &AppShared, req: IpcRequest) -> IpcResponse {
                 Err(e) => IpcResponse::err(e),
             }
         }
-        IpcRequest::WebhookRemove { name } => {
-            let existing = app
-                .engine
-                .config()
-                .webhooks
-                .into_iter()
-                .find(|h| h.name == name);
-            let Some(hook) = existing else {
-                return IpcResponse::err(format!("Webhook '{name}' not found"));
-            };
-            let _ = app.secrets.delete(&hook.effective_secret_target());
-            match app.engine.update_config(|cfg| {
-                cfg.webhooks.retain(|h| h.name != name);
-            }) {
-                Ok(updated) => IpcResponse::ok(json!({ "webhooks": updated.webhooks })),
-                Err(e) => IpcResponse::err(e),
+        IpcRequest::WebhookRemove { name } => match app.remove_webhook(&name) {
+            Ok(webhooks) => IpcResponse::ok(json!({ "webhooks": webhooks })),
+            Err(RemoveWebhookError::NotFound) => {
+                IpcResponse::err(format!("Webhook '{name}' not found"))
             }
-        }
+            Err(RemoveWebhookError::Other(e)) => IpcResponse::err(e),
+        },
         IpcRequest::WebhookTest { name } => match app.engine.dispatcher().test_webhook(&name) {
             Some(res) if res.ok => IpcResponse::ok(serde_json::to_value(res).unwrap_or(json!({}))),
             Some(res) => IpcResponse {
