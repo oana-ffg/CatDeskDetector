@@ -1,0 +1,1089 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>CatDeskDetector</title>
+  <style>
+    :root {
+      --bg: #0f1117;
+      --panel: #171b24;
+      --panel-2: #1f2533;
+      --border: #2c3447;
+      --text: #e6eaf2;
+      --muted: #9aa4b8;
+      --green: #22c55e;
+      --red: #ef4444;
+      --amber: #f59e0b;
+      --blue: #3b82f6;
+      --cyan: #06b6d4;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.45;
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 20px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+    }
+    .title-row { display: flex; align-items: center; gap: 10px; }
+    h1 { margin: 0; font-size: 1.1rem; }
+    .badge {
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-weight: 700;
+      font-size: 0.78rem;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+    }
+    .badge.clear { background: rgba(34, 197, 94, 0.2); color: var(--green); border: 1px solid var(--green); }
+    .badge.cat { background: rgba(239, 68, 68, 0.25); color: #fca5a5; border: 1px solid var(--red); }
+    .badge.paused { background: rgba(245, 158, 11, 0.2); color: var(--amber); border: 1px solid var(--amber); }
+    .stats { display: flex; flex-wrap: wrap; gap: 14px; font-size: 0.83rem; color: var(--muted); }
+    .stats strong { color: var(--text); }
+    .actions { display: flex; flex-wrap: wrap; gap: 8px; }
+    nav.tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      padding: 10px 20px 0;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+    }
+    nav.tabs button {
+      background: transparent;
+      border: 1px solid transparent;
+      border-bottom: 2px solid transparent;
+      border-radius: 6px 6px 0 0;
+      color: var(--muted);
+      padding: 8px 14px;
+      font-weight: 600;
+    }
+    nav.tabs button.active {
+      color: var(--text);
+      background: var(--bg);
+      border-color: var(--border);
+      border-bottom-color: var(--blue);
+    }
+    button {
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      padding: 7px 12px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 0.84rem;
+      font-weight: 500;
+    }
+    button:hover { border-color: var(--blue); }
+    button:disabled { opacity: 0.5; cursor: not-allowed; }
+    button.primary { background: var(--blue); border-color: var(--blue); color: #fff; }
+    button.warn { background: rgba(245, 158, 11, 0.18); border-color: var(--amber); color: #fde68a; }
+    button.danger { background: rgba(239, 68, 68, 0.2); border-color: var(--red); color: #fecaca; }
+    button.good { background: rgba(34, 197, 94, 0.18); border-color: var(--green); color: #bbf7d0; }
+    .banner {
+      margin: 12px 20px 0;
+      padding: 10px 14px;
+      border-radius: 8px;
+      background: rgba(239, 68, 68, 0.15);
+      border: 1px solid var(--red);
+      color: #fecaca;
+      display: none;
+      font-size: 0.88rem;
+    }
+    .tab-pane { display: none; padding: 16px 20px 28px; }
+    .tab-pane.active { display: block; }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: minmax(0, 1.5fr) minmax(320px, 0.9fr);
+      gap: 16px;
+    }
+    .grid-equal {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+      gap: 16px;
+    }
+    @media (max-width: 1050px) { .grid-2 { grid-template-columns: 1fr; } }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+      margin-bottom: 16px;
+    }
+    .card h2 {
+      margin: 0 0 12px;
+      font-size: 0.98rem;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 10px;
+    }
+    .video-wrap {
+      position: relative;
+      width: 100%;
+      background: #000;
+      border-radius: 8px;
+      overflow: hidden;
+      user-select: none;
+    }
+    .video-wrap img { display: block; width: 100%; height: auto; }
+    .video-wrap canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+    .video-wrap canvas.editing { pointer-events: auto; cursor: crosshair; }
+    .toolbar { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; align-items: center; }
+    .hint { font-size: 0.8rem; color: var(--muted); margin-top: 6px; }
+    .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; font-size: 0.85rem; }
+    label { display: flex; flex-direction: column; gap: 4px; color: var(--muted); font-size: 0.84rem; margin-bottom: 8px; }
+    input[type="number"], input[type="text"], input[type="password"], input[type="email"], select, textarea {
+      background: var(--bg);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 9px;
+      font-size: 0.86rem;
+    }
+    .check-row {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-direction: row;
+      color: var(--text);
+      margin: 6px 0;
+    }
+    table { width: 100%; border-collapse: collapse; font-size: 0.82rem; }
+    th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; }
+    .gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
+    .snap-card {
+      background: var(--panel-2);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+    .snap-card img { width: 100%; aspect-ratio: 16 / 9; object-fit: cover; background: #000; cursor: pointer; }
+    .snap-body { padding: 10px; font-size: 0.82rem; display: flex; flex-direction: column; gap: 6px; }
+    .pills { display: flex; flex-wrap: wrap; gap: 5px; }
+    .pill { padding: 2px 7px; border-radius: 4px; background: var(--bg); border: 1px solid var(--border); font-size: 0.75rem; }
+    .pill.hit { border-color: var(--green); color: #86efac; }
+    .pill.disagree { border-color: var(--amber); color: #fde68a; }
+    .pill.label-tp { background: rgba(34,197,94,0.2); border-color: var(--green); }
+    .pill.label-fp { background: rgba(239,68,68,0.2); border-color: var(--red); }
+    .pill.label-miss { background: rgba(245,158,11,0.2); border-color: var(--amber); }
+    .review-btns { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+    .review-btns button { padding: 4px 8px; font-size: 0.76rem; }
+    .diag-pre {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 10px;
+      font-family: ui-monospace, Consolas, monospace;
+      font-size: 0.78rem;
+      white-space: pre-wrap;
+      max-height: 220px;
+      overflow: auto;
+      color: var(--muted);
+    }
+    .toast {
+      position: fixed;
+      bottom: 16px;
+      right: 16px;
+      background: var(--panel-2);
+      border: 1px solid var(--cyan);
+      padding: 10px 14px;
+      border-radius: 8px;
+      font-size: 0.86rem;
+      display: none;
+      z-index: 99;
+      max-width: 440px;
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="title-row">
+      <h1>CatDeskDetector</h1>
+      <span id="stateBadge" class="badge clear">CLEAR</span>
+    </div>
+    <div class="stats">
+      <span>Models: <strong id="statModel">-</strong></span>
+      <span>FPS: <strong id="statFps">-</strong></span>
+      <span>Backend: <strong id="statBackend">-</strong></span>
+      <span>LAN: <strong id="statLan">-</strong></span>
+    </div>
+    <div class="actions">
+      <button class="warn" onclick="logMissedCat()">Log Missed Cat</button>
+      <button id="btnPause" onclick="togglePause()">Pause</button>
+      <button id="btnLogout" onclick="logout()">Sign Out</button>
+    </div>
+  </header>
+
+  <nav class="tabs">
+    <button class="active" data-tab="live" onclick="switchTab('live')">Live &amp; Zone</button>
+    <button data-tab="alerts" onclick="switchTab('alerts')">Pushover &amp; Webhooks</button>
+    <button data-tab="lan" onclick="switchTab('lan')">LAN, Login &amp; App</button>
+    <button data-tab="calibration" onclick="switchTab('calibration')">Calibration &amp; Logs</button>
+    <button data-tab="issue" onclick="switchTab('issue')">Report Issue</button>
+  </nav>
+
+  <div id="errorBanner" class="banner"></div>
+
+  <!-- TAB 1: LIVE VIEW & ZONE -->
+  <section id="tab-live" class="tab-pane active">
+    <div class="grid-2">
+      <div class="card">
+        <h2>
+          <span>Live Desk Feed</span>
+          <label class="check-row" style="font-size:0.8rem;font-weight:400;margin:0">
+            <input type="checkbox" id="chkPreviewMask" onchange="togglePreviewMask(this.checked)" />
+            Mask monitors in preview
+          </label>
+        </h2>
+        <div class="video-wrap">
+          <img id="liveImg" src="/stream.mjpg" alt="Live webcam stream" onerror="scheduleStreamReconnect()" />
+          <canvas id="roiCanvas"></canvas>
+        </div>
+        <div class="toolbar">
+          <button id="btnEditPoly" class="primary" onclick="toggleEditPolygon()">Edit Keyboard Area</button>
+          <button id="btnSavePoly" class="good" style="display:none" onclick="savePolygon()">Save Area</button>
+          <button id="btnCancelPoly" style="display:none" onclick="cancelEditPolygon()">Cancel</button>
+          <button id="btnAddVert" style="display:none" onclick="addVertexMidpoint()">Add Vertex</button>
+        </div>
+        <div id="polyHint" class="hint" style="display:none">
+          Drag yellow handles to outline the keyboard/desk zone. Right-click a handle to remove it. Double-click any edge to add a handle.
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Detection Tuning</h2>
+        <div class="form-grid">
+          <label>Enter confidence
+            <input type="number" id="cfgEnterConf" step="0.02" min="0.05" max="0.95" />
+          </label>
+          <label>Stay confidence
+            <input type="number" id="cfgStayConf" step="0.02" min="0.05" max="0.95" />
+          </label>
+          <label>Confirm frames (ON)
+            <input type="number" id="cfgConfirmFrames" step="1" min="1" max="20" />
+          </label>
+          <label>Clear debounce (sec)
+            <input type="number" id="cfgClearSec" step="0.5" min="0.5" max="120" />
+          </label>
+          <label>Min zone overlap
+            <input type="number" id="cfgOverlap" step="0.02" min="0.01" max="1.0" />
+          </label>
+          <label>Target FPS
+            <input type="number" id="cfgFps" step="0.5" min="0.5" max="30" />
+          </label>
+        </div>
+        <label class="check-row"><input type="checkbox" id="cfgCrop" /> Crop to desk band (higher pixel detail for partial cats)</label>
+        <label class="check-row"><input type="checkbox" id="cfgLowLight" /> Enhance low-light contrast</label>
+        <label class="check-row"><input type="checkbox" id="cfgMaskSnap" /> Mask monitors in saved snapshots</label>
+        <div class="toolbar">
+          <button class="primary" onclick="saveDetectionSettings()">Save Detection Settings</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 2: PUSHOVER & WEBHOOKS -->
+  <section id="tab-alerts" class="tab-pane">
+    <div class="grid-equal">
+      <div class="card">
+        <h2>
+          <span>Pushover Notifications (Text-Only)</span>
+          <span id="pushConfiguredPill" class="pill">Checking…</span>
+        </h2>
+        <label class="check-row"><input type="checkbox" id="cfgPushover" /> Enable Pushover alerts on cat enter / exit</label>
+        <div class="form-grid">
+          <label>Priority (Cat ON)
+            <select id="cfgPushPrioOn">
+              <option value="-2">Lowest (-2)</option>
+              <option value="-1">Quiet (-1)</option>
+              <option value="0">Normal (0)</option>
+              <option value="1">High (1)</option>
+            </select>
+          </label>
+          <label>Priority (Desk Clear)
+            <select id="cfgPushPrioOff">
+              <option value="-2">Lowest (-2)</option>
+              <option value="-1">Quiet (-1)</option>
+              <option value="0">Normal (0)</option>
+              <option value="1">High (1)</option>
+            </select>
+          </label>
+        </div>
+        <div class="toolbar" style="margin-bottom:14px">
+          <button class="primary" onclick="savePushoverSettings()">Save Pushover Options</button>
+          <button onclick="testPushover()">Send Test Pushover</button>
+        </div>
+        <hr style="border:none;border-top:1px solid var(--border);margin:14px 0" />
+        <div class="hint" style="margin-bottom:8px">Update credentials (stored in Windows Credential Manager; never shown again):</div>
+        <label>Pushover User Key (30 chars)
+          <input type="password" id="pushUserKey" autocomplete="off" placeholder="Leave blank if keeping existing user key" />
+        </label>
+        <label>Pushover App API Token (30 chars)
+          <input type="password" id="pushAppToken" autocomplete="off" placeholder="From pushover.net/apps/build" />
+        </label>
+        <div class="toolbar">
+          <button class="good" onclick="savePushoverCreds()">Validate &amp; Store Pushover Key</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Webhooks (CatGuard HMAC &amp; Generic)</h2>
+        <div id="webhooksList" style="margin-bottom:14px;font-size:0.84rem;color:var(--muted)">No webhooks configured.</div>
+        <hr style="border:none;border-top:1px solid var(--border);margin:14px 0" />
+        <div class="form-grid">
+          <label>Name
+            <input type="text" id="whName" placeholder="e.g. mac-catguard" />
+          </label>
+          <label>Type
+            <select id="whKind" onchange="toggleWebhookFields()">
+              <option value="catguard">CatGuard (HMAC-SHA256)</option>
+              <option value="generic">Generic JSON POST</option>
+            </select>
+          </label>
+        </div>
+        <label>Endpoint URL
+          <input type="text" id="whUrl" placeholder="http://192.168.x.x:38471" />
+        </label>
+        <div id="whCatguardFields">
+          <div class="form-grid">
+            <label>Source ID
+              <input type="text" id="whSourceId" value="cat-desk-detector" />
+            </label>
+            <label>Lease TTL (seconds)
+              <input type="number" id="whTtl" value="300" min="0" max="86400" />
+            </label>
+          </div>
+          <label>Shared HMAC Secret (stored in Credential Manager)
+            <input type="password" id="whSecret" autocomplete="off" placeholder="Paste secret from CatGuard Settings" />
+          </label>
+        </div>
+        <div class="toolbar">
+          <button class="primary" onclick="addWebhook()">Add Webhook</button>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: LAN, LOGIN & APP -->
+  <section id="tab-lan" class="tab-pane">
+    <div class="grid-equal">
+      <div class="card">
+        <h2>LAN Web Server</h2>
+        <p class="hint" style="margin-top:0">When OFF, CatDeskDetector listens only on <code>127.0.0.1</code> for this tray window. When ON, it binds <code>0.0.0.0</code> so you can view &amp; control it from your Mac or phone over LAN (protected by your password).</p>
+        <div class="toolbar">
+          <button id="btnLanToggle" class="primary" onclick="toggleLan()">Toggle LAN</button>
+          <span id="lanUrlHint" class="hint" style="margin:0"></span>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>Web Login Password</h2>
+        <div id="authStateText" class="hint" style="margin-top:0;margin-bottom:10px">-</div>
+        <div id="setPwWrap" style="display:none">
+          <label>New Password (min 8 chars)
+            <input type="password" id="pwSetNew" autocomplete="new-password" />
+          </label>
+          <div class="toolbar">
+            <button class="good" onclick="setPasswordDirect()">Set Web Password</button>
+          </div>
+        </div>
+        <div id="changePwWrap">
+          <label>Current Password
+            <input type="password" id="pwCurrent" autocomplete="current-password" />
+          </label>
+          <label>New Password (min 8 chars)
+            <input type="password" id="pwNew" autocomplete="new-password" />
+          </label>
+          <div class="toolbar">
+            <button class="primary" onclick="changePassword()">Change Password</button>
+            <button class="warn" onclick="logoutAll()">Sign Out All Devices</button>
+            <button id="btnResetPw" class="danger" onclick="resetPassword()">Reset Password</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>App &amp; Updates</h2>
+        <p class="hint" style="margin-top:0">Version: <strong id="appVersionText">-</strong></p>
+        <label class="check-row"><input type="checkbox" id="cfgAutostart" onchange="toggleAutostart(this.checked)" /> Start CatDeskDetector at Windows login</label>
+        <label class="check-row"><input type="checkbox" id="cfgAutoUpdate" onchange="toggleAutoUpdate(this.checked)" /> Automatically check for signed GitHub Releases</label>
+        <div class="toolbar">
+          <button onclick="checkUpdates()">Check for Updates</button>
+        </div>
+        <div id="updateResult" class="hint" style="margin-top:8px"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 4: CALIBRATION & LOGS -->
+  <section id="tab-calibration" class="tab-pane">
+    <div class="grid-2">
+      <div class="card">
+        <h2>
+          <span>Model Comparison Scoreboard</span>
+          <button onclick="refreshLogs()">Refresh</button>
+        </h2>
+        <table>
+          <thead>
+            <tr>
+              <th>Model</th><th>Frames</th><th>Avg ms</th><th>Hits</th><th>Low-conf</th><th>TP / FP / FN</th><th>Prec / Rec</th>
+            </tr>
+          </thead>
+          <tbody id="scoreboardBody">
+            <tr><td colspan="7" style="color:var(--muted)">No comparisons logged yet.</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="card">
+        <h2>Recent Transitions</h2>
+        <div id="eventsList" style="font-size:0.82rem;color:var(--muted)">No transitions yet.</div>
+      </div>
+    </div>
+    <div class="card">
+      <h2>
+        <span>Recent Snapshots &amp; Calibration Review</span>
+        <button onclick="refreshLogs()">Refresh Gallery</button>
+      </h2>
+      <div id="gallery" class="gallery"></div>
+    </div>
+  </section>
+
+  <!-- TAB 5: REPORT ISSUE -->
+  <section id="tab-issue" class="tab-pane">
+    <div class="card" style="max-width:740px">
+      <h2>Report an Issue</h2>
+      <p class="hint" style="margin-top:0">Submits directly to the FireFun issue intake service (no GitHub account required), or copy the report to file on GitHub Issues.</p>
+      <label>Summary (optional, max 160 chars)
+        <input type="text" id="issueSummary" maxlength="160" placeholder="Short one-line summary" />
+      </label>
+      <label>Description (required, max 4000 chars)
+        <textarea id="issueMessage" rows="5" maxlength="4000" placeholder="What happened, what you expected, and steps to reproduce…"></textarea>
+      </label>
+      <label>Reply-to email (optional)
+        <input type="email" id="issueReplyTo" maxlength="254" placeholder="you@example.com" />
+      </label>
+      <label class="check-row"><input type="checkbox" id="issueIncludeLogs" checked onchange="loadDiagnosticsPreview()" /> Include sanitized diagnostics (allowlisted metadata only; no secrets or images)</label>
+      <pre id="diagPreview" class="diag-pre">Loading diagnostics…</pre>
+      <div class="toolbar">
+        <button id="btnSendIssue" class="primary" onclick="submitIssue()">Send Report</button>
+        <button onclick="copyIssueReport()">Copy Report</button>
+        <button onclick="window.open('https://github.com/oana-ffg/CatDeskDetector/issues/new','_blank')">Open GitHub Issues</button>
+      </div>
+      <div id="issueStatus" class="hint" style="margin-top:8px"></div>
+    </div>
+  </section>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    let currentConfig = null;
+    let lastStatus = null;
+    let lastBoundAddr = null;
+    let wasDisconnected = false;
+    let isPaused = false;
+    let editingPoly = false;
+    let draftPoly = [];
+    let draggingIdx = -1;
+
+    function escHtml(str) {
+      return String(str ?? "")
+        .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+    }
+
+    function formatDetail(detail, fallback) {
+      if (Array.isArray(detail)) return detail.map(e => (e && e.msg ? e.msg : JSON.stringify(e))).join("; ");
+      if (detail && typeof detail === "object") return detail.error || JSON.stringify(detail);
+      return detail || fallback;
+    }
+
+    function showToast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.style.display = "block";
+      clearTimeout(el._t);
+      el._t = setTimeout(() => { el.style.display = "none"; }, 4200);
+    }
+
+    function switchTab(name) {
+      document.querySelectorAll("nav.tabs button").forEach(b => b.classList.toggle("active", b.dataset.tab === name));
+      document.querySelectorAll(".tab-pane").forEach(p => p.classList.toggle("active", p.id === "tab-" + name));
+      if (name === "issue") loadDiagnosticsPreview();
+      if (name === "calibration") refreshLogs();
+    }
+
+    async function apiFetch(url, opts = {}) {
+      const res = await fetch(url, opts);
+      if (res.status === 401) { window.location.replace("/login"); throw new Error("Unauthorized"); }
+      return res;
+    }
+
+    async function loadConfig() {
+      try {
+        const res = await apiFetch("/api/config");
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        currentConfig = await res.json();
+        document.getElementById("cfgEnterConf").value = currentConfig.enter_confidence;
+        document.getElementById("cfgStayConf").value = currentConfig.stay_confidence;
+        document.getElementById("cfgConfirmFrames").value = currentConfig.enter_confirm_frames;
+        document.getElementById("cfgClearSec").value = currentConfig.exit_clear_seconds;
+        document.getElementById("cfgOverlap").value = currentConfig.min_desk_overlap;
+        document.getElementById("cfgFps").value = currentConfig.target_fps;
+        document.getElementById("cfgCrop").checked = currentConfig.use_inference_crop;
+        document.getElementById("cfgLowLight").checked = currentConfig.enhance_low_light;
+        document.getElementById("cfgMaskSnap").checked = currentConfig.mask_monitors;
+        document.getElementById("cfgPushover").checked = currentConfig.pushover_enabled;
+        document.getElementById("cfgPushPrioOn").value = String(currentConfig.pushover_priority_on);
+        document.getElementById("cfgPushPrioOff").value = String(currentConfig.pushover_priority_off);
+        document.getElementById("cfgAutostart").checked = currentConfig.start_at_login;
+        document.getElementById("cfgAutoUpdate").checked = currentConfig.automatic_updates;
+        renderWebhooks(currentConfig.webhooks || []);
+      } catch (e) {
+        if (e.message !== "Unauthorized") showToast("Failed to load config: " + e.message);
+      }
+    }
+
+    function renderWebhooks(hooks) {
+      const el = document.getElementById("webhooksList");
+      if (!hooks.length) {
+        el.innerHTML = '<div style="color:var(--muted)">No webhooks configured yet.</div>';
+        return;
+      }
+      el.innerHTML = hooks.map(h => `
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;padding:8px 0;border-bottom:1px solid var(--border)">
+          <div>
+            <strong>${escHtml(h.name)}</strong>
+            <span class="pill">${escHtml(h.kind)}</span>
+            <div style="color:var(--muted);font-size:0.78rem">${escHtml(h.url)}</div>
+          </div>
+          <div style="display:flex;gap:6px">
+            <button onclick="testWebhook('${escHtml(h.name)}')">Test</button>
+            <button class="danger" onclick="removeWebhook('${escHtml(h.name)}')">Remove</button>
+          </div>
+        </div>
+      `).join("");
+    }
+
+    function toggleWebhookFields() {
+      const kind = document.getElementById("whKind").value;
+      document.getElementById("whCatguardFields").style.display = kind === "catguard" ? "block" : "none";
+    }
+
+    async function saveDetectionSettings() {
+      const patch = {
+        enter_confidence: parseFloat(document.getElementById("cfgEnterConf").value),
+        stay_confidence: parseFloat(document.getElementById("cfgStayConf").value),
+        enter_confirm_frames: parseInt(document.getElementById("cfgConfirmFrames").value, 10),
+        exit_clear_seconds: parseFloat(document.getElementById("cfgClearSec").value),
+        min_desk_overlap: parseFloat(document.getElementById("cfgOverlap").value),
+        target_fps: parseFloat(document.getElementById("cfgFps").value),
+        use_inference_crop: document.getElementById("cfgCrop").checked,
+        enhance_low_light: document.getElementById("cfgLowLight").checked,
+        mask_monitors: document.getElementById("cfgMaskSnap").checked
+      };
+      const res = await apiFetch("/api/config", { method: "PATCH", headers: {"Content-Type":"application/json"}, body: JSON.stringify(patch) });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { showToast("Save failed: " + formatDetail(data.detail || data.error, res.status)); return; }
+      currentConfig = data.config || currentConfig;
+      showToast("Detection settings saved!");
+    }
+
+    async function savePushoverSettings() {
+      const patch = {
+        pushover_enabled: document.getElementById("cfgPushover").checked,
+        pushover_priority_on: parseInt(document.getElementById("cfgPushPrioOn").value, 10),
+        pushover_priority_off: parseInt(document.getElementById("cfgPushPrioOff").value, 10)
+      };
+      const res = await apiFetch("/api/config", { method: "PATCH", headers: {"Content-Type":"application/json"}, body: JSON.stringify(patch) });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { showToast("Save failed: " + formatDetail(data.detail || data.error, res.status)); return; }
+      currentConfig = data.config || currentConfig;
+      showToast("Pushover options saved!");
+    }
+
+    async function savePushoverCreds() {
+      const user_key = document.getElementById("pushUserKey").value.trim();
+      const application_token = document.getElementById("pushAppToken").value.trim();
+      if (!application_token) { showToast("Enter a 30-char Pushover application token."); return; }
+      const res = await apiFetch("/api/pushover/credentials", {
+        method: "POST",
+        headers: {"Content-Type":"application/json"},
+        body: JSON.stringify({ user_key, application_token })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { showToast("Pushover setup failed: " + formatDetail(data.detail || data.error, res.status)); return; }
+      document.getElementById("pushUserKey").value = "";
+      document.getElementById("pushAppToken").value = "";
+      showToast("Pushover key validated & saved in Credential Manager!");
+      refreshStatus();
+    }
+
+    async function testPushover() {
+      const res = await apiFetch("/api/test-pushover", { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      showToast(data.ok ? "Pushover test sent!" : "Pushover failed: " + (data.detail || data.error));
+      refreshStatus();
+    }
+
+    async function addWebhook() {
+      const payload = {
+        name: document.getElementById("whName").value.trim(),
+        kind: document.getElementById("whKind").value,
+        url: document.getElementById("whUrl").value.trim(),
+        source_id: document.getElementById("whSourceId").value.trim() || "cat-desk-detector",
+        ttl_seconds: parseInt(document.getElementById("whTtl").value, 10) || 300,
+        secret: document.getElementById("whSecret").value.trim() || null
+      };
+      const res = await apiFetch("/api/webhooks", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify(payload) });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { showToast("Add webhook failed: " + formatDetail(data.detail || data.error, res.status)); return; }
+      document.getElementById("whName").value = "";
+      document.getElementById("whUrl").value = "";
+      document.getElementById("whSecret").value = "";
+      showToast("Webhook added!");
+      loadConfig();
+    }
+
+    async function removeWebhook(name) {
+      const res = await apiFetch("/api/webhooks/" + encodeURIComponent(name), { method: "DELETE" });
+      if (!res.ok) { showToast("Remove failed"); return; }
+      showToast("Webhook removed");
+      loadConfig();
+    }
+
+    async function testWebhook(name) {
+      const res = await apiFetch("/api/webhooks/" + encodeURIComponent(name) + "/test", { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      showToast(data.ok ? `Webhook '${name}' OK (${data.detail})` : `Webhook '${name}' failed: ${data.detail || data.error}`);
+    }
+
+    let streamRetryTimer = null;
+    function scheduleStreamReconnect() {
+      clearTimeout(streamRetryTimer);
+      streamRetryTimer = setTimeout(() => {
+        const img = document.getElementById("liveImg");
+        if (img) img.src = "/stream.mjpg?t=" + Date.now();
+      }, 1000);
+    }
+
+    async function toggleLan() {
+      const next = !(lastStatus && lastStatus.lan_enabled);
+      const res = await apiFetch("/api/lan", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ enabled: next }) });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { showToast("LAN toggle failed: " + formatDetail(data.error, res.status)); return; }
+      showToast(data.lan_enabled ? "LAN server enabled on 0.0.0.0!" : "LAN server disabled (localhost only)");
+      scheduleStreamReconnect();
+      setTimeout(refreshStatus, 600);
+    }
+
+    async function setPasswordDirect() {
+      const password = document.getElementById("pwSetNew").value;
+      const res = await apiFetch("/api/auth/set-password", {
+        method: "POST",
+        headers: {"Content-Type":"application/json"},
+        body: JSON.stringify({ password })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { showToast("Set password failed: " + formatDetail(data.detail || data.error, res.status)); return; }
+      document.getElementById("pwSetNew").value = "";
+      showToast("Web password saved in Windows Credential Manager!");
+      refreshStatus();
+    }
+
+    async function changePassword() {
+      const current_password = document.getElementById("pwCurrent").value;
+      const new_password = document.getElementById("pwNew").value;
+      const res = await apiFetch("/api/auth/change-password", {
+        method: "POST",
+        headers: {"Content-Type":"application/json"},
+        body: JSON.stringify({ current_password, new_password })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { showToast("Password change failed: " + formatDetail(data.detail || data.error, res.status)); return; }
+      document.getElementById("pwCurrent").value = "";
+      document.getElementById("pwNew").value = "";
+      showToast("Password updated & other sessions revoked!");
+    }
+
+    async function resetPassword() {
+      if (!confirm("Reset web password? All LAN sessions will be signed out until you set a new password here or via `catdesk auth set-password`.")) return;
+      const res = await apiFetch("/api/auth/reset-password", { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { showToast("Reset failed: " + formatDetail(data.detail || data.error, res.status)); return; }
+      showToast("Password reset! Set a new password below before using LAN access.");
+      refreshStatus();
+    }
+
+    async function logoutAll() {
+      const res = await apiFetch("/api/auth/logout-all", { method: "POST" });
+      if (res.ok) showToast("All LAN sessions signed out.");
+    }
+
+    async function toggleAutostart(enabled) {
+      const res = await apiFetch("/api/autostart", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ enabled }) });
+      if (!res.ok) { showToast("Failed to update Start at Login"); return; }
+      showToast(enabled ? "Start at login enabled" : "Start at login disabled");
+    }
+
+    async function toggleAutoUpdate(enabled) {
+      const res = await apiFetch("/api/config", { method: "PATCH", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ automatic_updates: enabled }) });
+      if (res.ok) { currentConfig = (await res.json()).config || currentConfig; showToast("Update preference saved"); }
+    }
+
+    async function checkUpdates() {
+      document.getElementById("updateResult").textContent = "Checking GitHub Releases…";
+      const res = await apiFetch("/api/update/check", { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      document.getElementById("updateResult").textContent = data.message || JSON.stringify(data);
+    }
+
+    async function loadDiagnosticsPreview() {
+      try {
+        const inc = document.getElementById("issueIncludeLogs").checked;
+        if (!inc) { document.getElementById("diagPreview").textContent = "(Diagnostics excluded)"; return; }
+        const res = await apiFetch("/api/issue/diagnostics");
+        const data = await res.json();
+        document.getElementById("diagPreview").textContent = data.diagnostics || "";
+      } catch (e) {}
+    }
+
+    async function submitIssue() {
+      const btn = document.getElementById("btnSendIssue");
+      btn.disabled = true;
+      document.getElementById("issueStatus").textContent = "Solving challenge & submitting…";
+      try {
+        const res = await apiFetch("/api/issue/submit", {
+          method: "POST",
+          headers: {"Content-Type":"application/json"},
+          body: JSON.stringify({
+            summary: document.getElementById("issueSummary").value,
+            message: document.getElementById("issueMessage").value,
+            reply_to: document.getElementById("issueReplyTo").value,
+            include_logs: document.getElementById("issueIncludeLogs").checked
+          })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          document.getElementById("issueStatus").textContent = "Failed: " + formatDetail(data.detail || data.error, res.status);
+        } else {
+          document.getElementById("issueStatus").textContent = "Submitted! Report ID: " + data.report_id;
+          document.getElementById("issueSummary").value = "";
+          document.getElementById("issueMessage").value = "";
+        }
+      } finally {
+        btn.disabled = false;
+      }
+    }
+
+    async function copyIssueReport() {
+      const text = `Summary: ${document.getElementById("issueSummary").value}\n\n${document.getElementById("issueMessage").value}\n\nDiagnostics:\n${document.getElementById("diagPreview").textContent}`;
+      await navigator.clipboard.writeText(text);
+      showToast("Report copied to clipboard!");
+    }
+
+    async function refreshStatus() {
+      try {
+        const res = await apiFetch("/api/status");
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        const st = await res.json();
+        if (wasDisconnected || (lastBoundAddr && st.bound_addr && st.bound_addr !== lastBoundAddr)) {
+          scheduleStreamReconnect();
+        }
+        wasDisconnected = false;
+        lastBoundAddr = st.bound_addr || lastBoundAddr;
+        lastStatus = st;
+        isPaused = st.paused;
+        document.getElementById("btnPause").textContent = isPaused ? "Resume" : "Pause";
+        document.getElementById("chkPreviewMask").checked = st.preview_mask_monitors;
+
+        const badge = document.getElementById("stateBadge");
+        if (st.paused) { badge.className = "badge paused"; badge.textContent = "PAUSED"; }
+        else if (st.state === "cat_on_desk") {
+          badge.className = "badge cat";
+          const rem = st.seconds_until_clear != null ? ` (${st.seconds_until_clear.toFixed(1)}s)` : "";
+          badge.textContent = "CAT ON DESK" + rem;
+        } else if (st.state === "unknown") { badge.className = "badge paused"; badge.textContent = "UNKNOWN"; }
+        else { badge.className = "badge clear"; badge.textContent = "CLEAR"; }
+
+        document.getElementById("statModel").textContent = st.primary_model + (st.shadow_models.length ? ` (+${st.shadow_models.join(", ")})` : "");
+        document.getElementById("statFps").textContent = st.effective_fps;
+        document.getElementById("statBackend").textContent = st.backend || "-";
+        document.getElementById("statLan").textContent = st.lan_enabled ? "ON" : "OFF";
+        document.getElementById("btnLanToggle").textContent = st.lan_enabled ? "Turn LAN Server OFF" : "Turn LAN Server ON";
+        document.getElementById("lanUrlHint").textContent = st.lan_enabled && st.lan_urls && st.lan_urls.length ? "Reachable at: " + st.lan_urls.join(" · ") : "Localhost only (127.0.0.1)";
+        document.getElementById("pushConfiguredPill").textContent = st.pushover_configured ? "Configured" : "Not configured";
+        document.getElementById("authStateText").textContent = st.auth_configured
+          ? "Password is set in Windows Credential Manager."
+          : "No web password set yet. Set one here (or via `catdesk auth set-password`) before using LAN access.";
+        const setWrap = document.getElementById("setPwWrap");
+        const chgWrap = document.getElementById("changePwWrap");
+        if (setWrap && chgWrap) {
+          setWrap.style.display = (!st.auth_configured && st.is_desktop) ? "block" : "none";
+          chgWrap.style.display = st.auth_configured ? "block" : "none";
+        }
+        const resetBtn = document.getElementById("btnResetPw");
+        if (resetBtn) resetBtn.style.display = st.is_desktop ? "" : "none";
+        document.getElementById("appVersionText").textContent = st.version || "-";
+
+        const errs = [];
+        if (st.bind_error) errs.push(st.bind_error);
+        if (st.camera && !st.camera.connected && st.camera.last_error) errs.push("Camera: " + st.camera.last_error);
+        if (st.errors) {
+          if (st.errors.engine) errs.push(st.errors.engine);
+          if (st.errors.storage) errs.push(st.errors.storage);
+          if (st.errors.pushover) errs.push("Pushover: " + st.errors.pushover);
+          for (const [k, v] of Object.entries(st.errors.shadow || {})) errs.push(`Shadow ${k}: ${v}`);
+          for (const [k, v] of Object.entries(st.errors.webhooks || {})) errs.push(`Webhook ${k}: ${v}`);
+        }
+        const banner = document.getElementById("errorBanner");
+        banner.style.display = errs.length ? "block" : "none";
+        banner.textContent = errs.join(" | ");
+      } catch (e) {
+        if (e.message === "Unauthorized") return;
+        wasDisconnected = true;
+        const badge = document.getElementById("stateBadge");
+        badge.className = "badge paused";
+        badge.textContent = "DISCONNECTED";
+      }
+    }
+
+    async function togglePause() {
+      await apiFetch("/api/pause", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ enabled: !isPaused }) });
+      refreshStatus();
+    }
+
+    async function togglePreviewMask(enabled) {
+      await apiFetch("/api/preview-mask", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ enabled }) });
+    }
+
+    async function logout() {
+      await fetch("/api/auth/logout", { method: "POST" });
+      window.location.replace("/login");
+    }
+
+    async function logMissedCat() {
+      const res = await apiFetch("/api/manual-capture", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ label: "missed_cat", note: "" }) });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { showToast("Capture failed: " + formatDetail(data.detail || data.error, res.status)); return; }
+      showToast("Captured frame!");
+      refreshLogs();
+      const note = prompt("Frame captured! Optional note (Cancel to keep without note):", "");
+      if (note !== null && note.trim() !== "" && data.id) {
+        await apiFetch(`/api/comparisons/${encodeURIComponent(data.id)}/label`, {
+          method: "POST",
+          headers: {"Content-Type":"application/json"},
+          body: JSON.stringify({ label: "missed_cat", note: note.trim() })
+        });
+        refreshLogs();
+      }
+    }
+
+    async function setReviewLabel(id, label) {
+      const res = await apiFetch(`/api/comparisons/${encodeURIComponent(id)}/label`, {
+        method: "POST",
+        headers: {"Content-Type":"application/json"},
+        body: JSON.stringify({ label })
+      });
+      if (res.ok) { showToast("Marked as " + label); refreshLogs(); }
+    }
+
+    async function refreshLogs() {
+      try {
+        const [sumRes, evRes, cmpRes] = await Promise.all([
+          apiFetch("/api/summary"),
+          apiFetch("/api/events?limit=20"),
+          apiFetch("/api/comparisons?limit=36")
+        ]);
+        const summary = await sumRes.json();
+        const events = await evRes.json();
+        const comparisons = await cmpRes.json();
+
+        const tbody = document.getElementById("scoreboardBody");
+        const mEntries = Object.entries(summary.models || {});
+        tbody.innerHTML = mEntries.length ? mEntries.map(([name, m]) => `
+          <tr>
+            <td><strong>${escHtml(name)}</strong></td>
+            <td>${escHtml(m.frames)}</td>
+            <td>${escHtml(m.avg_latency_ms)}</td>
+            <td>${escHtml(m.desk_hits_at_threshold)}</td>
+            <td>${escHtml(m.desk_hits_low_conf)}</td>
+            <td>${escHtml(m.tp)} / ${escHtml(m.fp)} / ${escHtml(m.fn)}</td>
+            <td>${escHtml(m.precision ?? "-")} / ${escHtml(m.recall ?? "-")}</td>
+          </tr>
+        `).join("") : '<tr><td colspan="7" style="color:var(--muted)">No comparisons logged yet.</td></tr>';
+
+        const evEl = document.getElementById("eventsList");
+        evEl.innerHTML = events.length ? events.map(ev => {
+          const ts = new Date(ev.timestamp).toLocaleTimeString();
+          const deliv = (ev.deliveries || []).map(d => `${escHtml(d.channel)}:${d.ok ? "ok" : "ERR"}`).join(", ");
+          const dur = ev.duration_seconds != null ? ` (${escHtml(ev.duration_seconds)}s)` : "";
+          return `<div style="padding:5px 0;border-bottom:1px solid var(--border)"><strong>${escHtml(ev.event)}</strong>${dur} &middot; conf ${escHtml(ev.confidence)} &middot; ${escHtml(ts)}<div style="color:var(--muted);font-size:0.76rem">${deliv || "pending / none"}</div></div>`;
+        }).join("") : "No transitions yet.";
+
+        const gal = document.getElementById("gallery");
+        gal.innerHTML = comparisons.length ? comparisons.map(c => {
+          const ts = new Date(c.timestamp).toLocaleString();
+          const pills = Object.entries(c.models || {}).map(([mn, md]) => {
+            const hit = md.max_desk_cat_conf >= (currentConfig ? currentConfig.enter_confidence : 0.45);
+            return `<span class="pill ${hit ? "hit" : ""}">${escHtml(mn)}: ${Number(md.max_desk_cat_conf).toFixed(2)} (${escHtml(md.latency_ms)}ms)</span>`;
+          }).join("");
+          const dis = c.disagreement ? '<span class="pill disagree">DISAGREE</span>' : "";
+          const rev = c.review ? `<span class="pill ${c.review.label === "true_positive" ? "label-tp" : c.review.label === "false_positive" ? "label-fp" : "label-miss"}">${escHtml(c.review.label)}${c.review.note ? ": " + escHtml(c.review.note) : ""}</span>` : "";
+          const cid = escHtml(c.id);
+          const img = c.snapshot_annotated ? `<img src="/snapshots/${encodeURIComponent(c.snapshot_annotated)}" onclick="window.open('/snapshots/${encodeURIComponent(c.snapshot_annotated)}','_blank')" loading="lazy" />` : "";
+          return `<div class="snap-card">${img}<div class="snap-body"><div style="display:flex;justify-content:space-between;color:var(--muted);font-size:0.75rem"><span>${escHtml(c.reason)}</span><span>${escHtml(ts)}</span></div><div class="pills">${pills}${dis}${rev}</div><div class="review-btns"><button class="good" onclick="setReviewLabel('${cid}','true_positive')">Real Cat</button><button class="danger" onclick="setReviewLabel('${cid}','false_positive')">False Positive</button><button class="warn" onclick="setReviewLabel('${cid}','missed_cat')">Missed Cat</button></div></div></div>`;
+        }).join("") : '<div style="color:var(--muted);font-size:0.85rem">No snapshots logged yet.</div>';
+      } catch (e) {}
+    }
+
+    // --- Interactive Polygon Editor ---
+    const canvas = document.getElementById("roiCanvas");
+    const ctx = canvas.getContext("2d");
+
+    function syncCanvasSize() {
+      const img = document.getElementById("liveImg");
+      canvas.width = img.clientWidth || 640;
+      canvas.height = img.clientHeight || 360;
+      drawDraftPoly();
+    }
+
+    function drawDraftPoly() {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      if (!editingPoly || draftPoly.length < 3) return;
+      ctx.save();
+      ctx.beginPath();
+      draftPoly.forEach(([nx, ny], i) => {
+        const x = nx * canvas.width, y = ny * canvas.height;
+        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+      });
+      ctx.closePath();
+      ctx.fillStyle = "rgba(6, 182, 212, 0.18)";
+      ctx.fill();
+      ctx.strokeStyle = "#facc15";
+      ctx.lineWidth = 2.5;
+      ctx.stroke();
+      draftPoly.forEach(([nx, ny], i) => {
+        const x = nx * canvas.width, y = ny * canvas.height;
+        ctx.beginPath();
+        ctx.arc(x, y, 7, 0, Math.PI * 2);
+        ctx.fillStyle = i === draggingIdx ? "#ef4444" : "#facc15";
+        ctx.fill();
+        ctx.strokeStyle = "#000";
+        ctx.lineWidth = 1.5;
+        ctx.stroke();
+      });
+      ctx.restore();
+    }
+
+    function toggleEditPolygon() {
+      if (!currentConfig) return;
+      editingPoly = !editingPoly;
+      if (editingPoly) {
+        draftPoly = currentConfig.desk_polygon.map(p => [p[0], p[1]]);
+        canvas.classList.add("editing");
+        ["btnSavePoly","btnCancelPoly","btnAddVert","polyHint"].forEach(id => document.getElementById(id).style.display = "");
+        syncCanvasSize();
+      } else {
+        cancelEditPolygon();
+      }
+    }
+
+    function cancelEditPolygon() {
+      editingPoly = false; draggingIdx = -1;
+      canvas.classList.remove("editing");
+      ["btnSavePoly","btnCancelPoly","btnAddVert","polyHint"].forEach(id => document.getElementById(id).style.display = "none");
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+    }
+
+    function addVertexMidpoint() {
+      if (draftPoly.length < 2) return;
+      const a = draftPoly[0], b = draftPoly[1];
+      draftPoly.splice(1, 0, [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]);
+      drawDraftPoly();
+    }
+
+    async function savePolygon() {
+      if (!currentConfig || draftPoly.length < 3) return;
+      const points = draftPoly.map(([x, y]) => [Number(x.toFixed(4)), Number(y.toFixed(4))]);
+      const res = await apiFetch("/api/zone", {
+        method: "PUT",
+        headers: {"Content-Type":"application/json"},
+        body: JSON.stringify({ points })
+      });
+      if (!res.ok) { showToast("Polygon save failed"); return; }
+      currentConfig.desk_polygon = points;
+      showToast("Keyboard area saved!");
+      cancelEditPolygon();
+    }
+
+    function getNormPos(e) {
+      const rect = canvas.getBoundingClientRect();
+      return [
+        Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width)),
+        Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height))
+      ];
+    }
+
+    function findVertex(nx, ny) {
+      let best = -1, bestDist = 0.03;
+      draftPoly.forEach(([px, py], i) => { const d = Math.hypot(px - nx, py - ny); if (d < bestDist) { bestDist = d; best = i; } });
+      return best;
+    }
+
+    function pointToSegmentDist(px, py, ax, ay, bx, by) {
+      const dx = bx - ax, dy = by - ay, lenSq = dx * dx + dy * dy;
+      if (lenSq === 0) return Math.hypot(px - ax, py - ay);
+      const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq));
+      return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+    }
+
+    canvas.addEventListener("mousedown", e => { if (!editingPoly || e.button !== 0) return; const [nx, ny] = getNormPos(e); draggingIdx = findVertex(nx, ny); drawDraftPoly(); });
+    canvas.addEventListener("mousemove", e => { if (!editingPoly || draggingIdx < 0) return; draftPoly[draggingIdx] = getNormPos(e); drawDraftPoly(); });
+    window.addEventListener("mouseup", () => { draggingIdx = -1; });
+    canvas.addEventListener("contextmenu", e => {
+      if (!editingPoly) return;
+      e.preventDefault();
+      if (draftPoly.length <= 3) return;
+      const [nx, ny] = getNormPos(e);
+      const idx = findVertex(nx, ny);
+      if (idx >= 0) { draftPoly.splice(idx, 1); drawDraftPoly(); }
+    });
+    canvas.addEventListener("dblclick", e => {
+      if (!editingPoly) return;
+      const [nx, ny] = getNormPos(e);
+      let bestIdx = 0, bestD = Infinity;
+      for (let i = 0; i < draftPoly.length; i++) {
+        const a = draftPoly[i], b = draftPoly[(i + 1) % draftPoly.length];
+        const d = pointToSegmentDist(nx, ny, a[0], a[1], b[0], b[1]);
+        if (d < bestD) { bestD = d; bestIdx = i + 1; }
+      }
+      draftPoly.splice(bestIdx, 0, [nx, ny]);
+      drawDraftPoly();
+    });
+    window.addEventListener("resize", () => { if (editingPoly) syncCanvasSize(); });
+
+    // Support opening directly to a specific tab (e.g. from tray "Report Issue...")
+    const hashTab = new URLSearchParams(window.location.search).get("tab");
+    if (hashTab) switchTab(hashTab);
+
+    loadConfig();
+    refreshStatus();
+    setInterval(refreshStatus, 1500);
+  </script>
+</body>
+</html>

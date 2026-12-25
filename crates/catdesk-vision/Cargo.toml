@@ -1,0 +1,25 @@
+[package]
+name = "catdesk-vision"
+description = "Native webcam capture and ONNX Runtime (DirectML/CPU) cat detector engine for CatDeskDetector"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+catdesk-core = { path = "../catdesk-core" }
+chrono = { version = "0.4", features = ["serde"] }
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+nokhwa = { version = "0.10.11", features = ["input-msmf"] }
+ort = { version = "2.0.0-rc.15", features = ["directml", "ndarray"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2"
+tracing = "0.1"
+
+[dev-dependencies]
+tempfile = "3.27.0"
