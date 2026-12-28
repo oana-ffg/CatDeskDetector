@@ -46,8 +46,15 @@
       const btn = document.getElementById("submitBtn");
       try {
         const res = await fetch("/api/auth/status");
-        if (!res.ok) throw new Error("HTTP " + res.status);
         const st = await res.json();
+        if (!res.ok) {
+          document.getElementById("subtitle").textContent = "Could not check web login status.";
+          showErr(st?.detail || ("HTTP " + res.status));
+          return;
+        }
+        if (typeof st?.configured !== "boolean" || typeof st.authenticated !== "boolean") {
+          throw new Error("Invalid login status");
+        }
         if (st.authenticated) { window.location.replace("/"); return; }
         if (!st.configured) {
           mode = "setup";
@@ -64,8 +71,8 @@
         }
         btn.disabled = false;
       } catch (e) {
-        document.getElementById("subtitle").textContent = "Could not reach CatDeskDetector.";
-        showErr("Connection error: " + e.message);
+        document.getElementById("subtitle").textContent = "Could not check web login status.";
+        showErr(e.message);
       }
     }
     async function submitForm(e) {

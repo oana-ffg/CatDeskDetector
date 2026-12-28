@@ -16,4 +16,6 @@ pub use detector::{
 };
 pub use engine::{DetectorEngine, EngineErrors, EngineStatus};
 pub use error::VisionError;
-pub use overlay::{OverlayDetection, OverlayScene, OverlayStatus, encode_jpeg, render_overlay};
+pub use overlay::{
+    OverlayDetection, OverlayScene, OverlayStatus, encode_jpeg, render_clean, render_overlay,
+};
