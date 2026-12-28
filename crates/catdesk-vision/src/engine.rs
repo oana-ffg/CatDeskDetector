@@ -652,8 +652,8 @@ impl DetectorEngine {
             (st.config.clone(), st.masks.clone(), st.state_machine.state())
         };
 
-        let crop = cfg.use_inference_crop.then_some(&cfg.inference_crop);
-        let crop_bottom = crop.map(|c| c.y2);
+        let crop = cfg.active_inference_crop();
+        let crop_bottom = cfg.inference_crop_bottom();
 
         let primary_out = {
             let mut det = primary_mtx.lock().unwrap_or_else(|e| e.into_inner());
@@ -785,7 +785,7 @@ impl DetectorEngine {
         device: &str,
         masks: &DeskMasks,
         min_overlap: f64,
-        crop_bottom: Option<f64>,
+        crop_bottom: f64,
     ) -> (ModelComparison, Vec<(VisionDetection, bool)>) {
         let raw: Vec<RawDetection> = out
             .detections
@@ -987,8 +987,8 @@ impl DetectorEngine {
                 };
                 prev_gray = Some((frame.width, frame.height, curr_gray));
 
-                let crop = cfg.use_inference_crop.then_some(&cfg.inference_crop);
-                let crop_bottom = crop.map(|c| c.y2);
+                let crop = cfg.active_inference_crop();
+                let crop_bottom = cfg.inference_crop_bottom();
 
                 let infer_res = {
                     let mut det = primary_mtx.lock().unwrap_or_else(|e| e.into_inner());
@@ -1216,8 +1216,8 @@ impl DetectorEngine {
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let cfg = self.config();
                 let masks = DeskMasks::from_config(&cfg, job.frame.width, job.frame.height);
-                let crop = cfg.use_inference_crop.then_some(&cfg.inference_crop);
-                let crop_bottom = crop.map(|c| c.y2);
+                let crop = cfg.active_inference_crop();
+                let crop_bottom = cfg.inference_crop_bottom();
 
                 let mut all_models = vec![job.primary_comp.clone()];
                 let mut overlay_dets: Vec<(String, usize, VisionDetection, bool)> = job
@@ -1283,7 +1283,7 @@ impl DetectorEngine {
                     .map(|m| m.max_desk_cat_conf >= cfg.enter_confidence)
                     .collect();
                 let any_hit = hits.iter().any(|&h| h);
-                let any_suspect = all_models.iter().any(|m| m.max_any_cat_conf >= 0.15);
+                let any_desk_suspect = all_models.iter().any(|m| m.max_desk_cat_conf >= 0.15);
                 let disagreement = any_hit && hits.iter().any(|&h| !h);
                 let verdict_unchanged = last_verdict_sig.as_ref() == Some(&hits);
 
@@ -1292,7 +1292,7 @@ impl DetectorEngine {
                     job.primary_state,
                     verdict_unchanged,
                     disagreement,
-                    any_suspect,
+                    any_desk_suspect,
                     now,
                     &cfg,
                 );
@@ -1329,7 +1329,7 @@ impl DetectorEngine {
 
                 last_verdict_sig = Some(hits);
 
-                if save_snapshot || any_suspect || job.force_snapshot {
+                if save_snapshot || any_desk_suspect || job.force_snapshot {
                     match self.logger.log_comparison(
                         &NewComparison {
                             reason,
