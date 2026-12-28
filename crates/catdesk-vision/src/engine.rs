@@ -128,7 +128,7 @@ struct ShadowQueues {
 
 struct SharedState {
     config: DetectorConfig,
-    masks: DeskMasks,
+    masks: Arc<DeskMasks>,
     state_machine: DeskPresenceStateMachine,
     paused: bool,
     preview_mask_monitors: bool,
@@ -219,7 +219,11 @@ impl DetectorEngine {
             }
         }
 
-        let masks = DeskMasks::from_config(&config, config.camera_width, config.camera_height);
+        let masks = Arc::new(DeskMasks::from_config(
+            &config,
+            config.camera_width,
+            config.camera_height,
+        ));
         let mut state_machine = DeskPresenceStateMachine::new(
             config.enter_confidence,
             config.stay_confidence,
@@ -399,7 +403,11 @@ impl DetectorEngine {
         next.validate().map_err(|e| e.to_string())?;
 
         // Build masks before writing to disk so invalid geometry never persists
-        let masks = DeskMasks::from_config(&next, next.camera_width, next.camera_height);
+        let masks = Arc::new(DeskMasks::from_config(
+            &next,
+            next.camera_width,
+            next.camera_height,
+        ));
         save_config(&next, &self.config_path).map_err(|e| e.to_string())?;
 
         if let Err(error) = after_save(pending) {
@@ -669,10 +677,14 @@ impl DetectorEngine {
             return Err(format!("Camera frame is stale ({age:.1}s old)"));
         }
 
-        let (cfg, masks, primary_state) = {
+        let (cfg, cached_masks, primary_state) = {
             let st = self.shared.read().unwrap_or_else(|e| e.into_inner());
-            (st.config.clone(), st.masks.clone(), st.state_machine.state())
+            let masks = (st.masks.width == frame.width && st.masks.height == frame.height)
+                .then(|| Arc::clone(&st.masks));
+            (st.config.clone(), masks, st.state_machine.state())
         };
+        let masks = cached_masks
+            .unwrap_or_else(|| Arc::new(DeskMasks::from_config(&cfg, frame.width, frame.height)));
 
         let crop = cfg.active_inference_crop();
         let crop_bottom = cfg.inference_crop_bottom();
@@ -985,14 +997,14 @@ impl DetectorEngine {
                 }
                 last_processed_mono = Some(frame.captured_mono_secs);
 
-                let masks = {
+                let cached_masks = {
                     let st = self.shared.read().unwrap_or_else(|e| e.into_inner());
-                    if st.masks.width == frame.width && st.masks.height == frame.height {
-                        st.masks.clone()
-                    } else {
-                        DeskMasks::from_config(&cfg, frame.width, frame.height)
-                    }
+                    (st.masks.width == frame.width && st.masks.height == frame.height)
+                        .then(|| Arc::clone(&st.masks))
                 };
+                let masks = cached_masks.unwrap_or_else(|| {
+                    Arc::new(DeskMasks::from_config(&cfg, frame.width, frame.height))
+                });
 
                 let curr_gray = to_grayscale(&frame);
                 let motion_score = match &prev_gray {
@@ -1236,8 +1248,20 @@ impl DetectorEngine {
             };
 
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let cfg = self.config();
-                let masks = DeskMasks::from_config(&cfg, job.frame.width, job.frame.height);
+                let (cfg, cached_masks) = {
+                    let st = self.shared.read().unwrap_or_else(|e| e.into_inner());
+                    let masks = (st.masks.width == job.frame.width
+                        && st.masks.height == job.frame.height)
+                        .then(|| Arc::clone(&st.masks));
+                    (st.config.clone(), masks)
+                };
+                let masks = cached_masks.unwrap_or_else(|| {
+                    Arc::new(DeskMasks::from_config(
+                        &cfg,
+                        job.frame.width,
+                        job.frame.height,
+                    ))
+                });
                 let crop = cfg.active_inference_crop();
                 let crop_bottom = cfg.inference_crop_bottom();
 
