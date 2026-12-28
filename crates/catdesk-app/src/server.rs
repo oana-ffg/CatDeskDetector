@@ -191,29 +191,57 @@ impl AppShared {
         Ok(())
     }
 
+    pub fn save_webhook(
+        &self,
+        target: WebhookTarget,
+        secret: Option<&str>,
+    ) -> Result<Vec<WebhookTarget>, String> {
+        let saved = self.engine.update_config_then(
+            |cfg| {
+                let key = target.effective_secret_target();
+                cfg.webhooks.retain(|h| h.name != target.name);
+                cfg.webhooks.push(target);
+                Ok(key)
+            },
+            |key| {
+                let clean = secret
+                    .unwrap_or_default()
+                    .trim_start_matches('\u{feff}')
+                    .trim();
+                if clean.is_empty() {
+                    return Ok(());
+                }
+                self.secrets
+                    .write_plain_utf16(
+                        &key,
+                        "CatDeskDetector Webhook",
+                        "HMAC shared secret for CatDeskDetector webhook",
+                        clean,
+                    )
+                    .map_err(|e| format!("Failed saving webhook secret: {e}"))
+            },
+        )?;
+        Ok(saved.webhooks)
+    }
+
     pub fn remove_webhook(&self, name: &str) -> Result<Vec<WebhookTarget>, RemoveWebhookError> {
         let mut not_found = false;
         let saved = self
             .engine
-            .try_update_config(|cfg| {
-                let Some(pos) = cfg.webhooks.iter().position(|h| h.name == name) else {
-                    not_found = true;
-                    return Err("webhook not found".into());
-                };
-                let secret_target = cfg.webhooks[pos].effective_secret_target();
-                // Delete the secret before removing from config so a credential-store
-                // failure keeps the webhook in config and allows retrying removal.
-                self.secrets.delete(&secret_target).map_err(|e| {
-                    tracing::error!(
-                        %e,
-                        webhook = name,
-                        "Failed deleting webhook secret; keeping webhook in config for retry"
-                    );
-                    format!("Failed deleting stored secret: {e}")
-                })?;
-                cfg.webhooks.remove(pos);
-                Ok(())
-            })
+            .update_config_then(
+                |cfg| {
+                    let Some(pos) = cfg.webhooks.iter().position(|h| h.name == name) else {
+                        not_found = true;
+                        return Err("webhook not found".into());
+                    };
+                    Ok(cfg.webhooks.remove(pos).effective_secret_target())
+                },
+                |key| {
+                    self.secrets
+                        .delete(&key)
+                        .map_err(|e| format!("Failed deleting stored secret: {e}"))
+                },
+            )
             .map_err(|e| {
                 if not_found {
                     RemoveWebhookError::NotFound
@@ -1083,7 +1111,7 @@ async fn add_webhook_handler(
     Json(body): Json<AddWebhookPayload>,
 ) -> Response {
     let target = WebhookTarget {
-        name: body.name.clone(),
+        name: body.name,
         url: body.url,
         kind: body.kind,
         enabled: true,
@@ -1100,30 +1128,10 @@ async fn add_webhook_handler(
         )
             .into_response();
     }
-    if let Some(secret) = body.secret {
-        let clean = secret.trim_start_matches('\u{FEFF}').trim();
-        if !clean.is_empty()
-            && let Err(e) = app.secrets.write_plain_utf16(
-                &target.effective_secret_target(),
-                "CatDeskDetector Webhook",
-                "HMAC shared secret for CatDeskDetector webhook",
-                clean,
-            )
-        {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({ "detail": format!("Failed saving secret: {e}") })),
-            )
-                .into_response();
-        }
-    }
-    match app.engine.update_config(|cfg| {
-        cfg.webhooks.retain(|h| h.name != body.name);
-        cfg.webhooks.push(target);
-    }) {
-        Ok(saved) => Json(json!({ "webhooks": saved.webhooks })).into_response(),
+    match app.save_webhook(target, body.secret.as_deref()) {
+        Ok(webhooks) => Json(json!({ "webhooks": webhooks })).into_response(),
         Err(e) => (
-            StatusCode::UNPROCESSABLE_ENTITY,
+            StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({ "detail": e })),
         )
             .into_response(),
@@ -1469,6 +1477,10 @@ mod tests {
     }
 
     fn make_test_app() -> (Arc<AppShared>, TempDir) {
+        make_test_app_with_secrets(Arc::new(MemorySecretStore::new()))
+    }
+
+    fn make_test_app_with_secrets(secrets: Arc<dyn SecretStore>) -> (Arc<AppShared>, TempDir) {
         let dir = TempDir::new().unwrap();
         let data_dir = dir.path().join("data");
         let models_dir = dir.path().join("models");
@@ -1481,7 +1493,6 @@ mod tests {
         catdesk_core::config::save_config(&cfg, &cfg_path).unwrap();
 
         let logger = Arc::new(LoggerStore::open(&data_dir).unwrap());
-        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
         let transport: Arc<dyn HttpTransport> = Arc::new(StubTransport);
         let on_delivery: DeliveryCallback = Arc::new(|_, _| {});
         let dispatcher = Arc::new(NotificationDispatcher::new(
@@ -1600,15 +1611,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn webhook_secret_trimming_and_delete_errors_are_handled_safely() {
+    async fn webhook_secret_trimming_and_credential_errors_are_handled_safely() {
         use crate::ipc_server::dispatch_request;
         use catdesk_core::ipc::IpcRequest;
         use catdesk_core::secrets::SecretError;
 
-        struct FailingDeleteStore {
+        struct FailingWebhookStore {
             inner: MemorySecretStore,
         }
-        impl SecretStore for FailingDeleteStore {
+        impl SecretStore for FailingWebhookStore {
             fn read_utf16_bytes(&self, target: &str) -> Result<Option<Vec<u8>>, SecretError> {
                 self.inner.read_utf16_bytes(target)
             }
@@ -1619,7 +1630,14 @@ mod tests {
                 comment: &str,
                 bytes: &[u8],
             ) -> Result<(), SecretError> {
-                self.inner.write_utf16_bytes(target, username, comment, bytes)
+                if target == "CatDeskDetector/webhooks/refused" {
+                    return Err(SecretError::Backend(
+                        target.into(),
+                        "simulated write failure".into(),
+                    ));
+                }
+                self.inner
+                    .write_utf16_bytes(target, username, comment, bytes)
             }
             fn delete(&self, target: &str) -> Result<(), SecretError> {
                 Err(SecretError::Backend(
@@ -1629,24 +1647,9 @@ mod tests {
             }
         }
 
-        let (base_app, _dir) = make_test_app();
-        let failing_secrets: Arc<dyn SecretStore> = Arc::new(FailingDeleteStore {
+        let (app, dir) = make_test_app_with_secrets(Arc::new(FailingWebhookStore {
             inner: MemorySecretStore::new(),
-        });
-        let (tx, _rx) = watch::channel(("127.0.0.1".into(), 8787));
-        let app = Arc::new(AppShared {
-            engine: Arc::clone(&base_app.engine),
-            auth: Arc::clone(&base_app.auth),
-            secrets: Arc::clone(&failing_secrets),
-            transport: Arc::clone(&base_app.transport),
-            ui: UiHandle::new(),
-            desktop_token: base_app.desktop_token.clone(),
-            exe_path: base_app.exe_path.clone(),
-            lan_rebind_tx: tx,
-            bound_addr: std::sync::RwLock::new("127.0.0.1:8787".into()),
-            bind_error: std::sync::RwLock::new(None),
-            shutdown_notify: Arc::new(Notify::new()),
-        });
+        }));
 
         // BOM followed by whitespace around a secret is trimmed properly.
         let add = dispatch_request(
@@ -1662,7 +1665,7 @@ mod tests {
         );
         assert!(add.ok, "{:?}", add.error);
         assert_eq!(
-            failing_secrets
+            app.secrets
                 .read_plain_utf16("CatDeskDetector/webhooks/guard")
                 .unwrap()
                 .as_deref(),
@@ -1683,7 +1686,7 @@ mod tests {
         );
         assert!(update_blank.ok);
         assert_eq!(
-            failing_secrets
+            app.secrets
                 .read_plain_utf16("CatDeskDetector/webhooks/guard")
                 .unwrap()
                 .as_deref(),
@@ -1692,7 +1695,12 @@ mod tests {
 
         // Secret deletion failure during removal must be surfaced AND keep the webhook
         // in config so the user can retry removal cleanly.
-        let remove = dispatch_request(&app, IpcRequest::WebhookRemove { name: "guard".into() });
+        let remove = dispatch_request(
+            &app,
+            IpcRequest::WebhookRemove {
+                name: "guard".into(),
+            },
+        );
         assert!(!remove.ok);
         assert!(
             remove
@@ -1704,7 +1712,79 @@ mod tests {
         );
         assert_eq!(app.engine.config().webhooks.len(), 1);
 
-        base_app.engine.stop();
+        let mut refused = app.engine.config().webhooks[0].clone();
+        refused.name = "refused".into();
+        let err = app.save_webhook(refused, Some("new-secret")).unwrap_err();
+        assert!(err.contains("simulated write failure"), "{err}");
+        assert_eq!(app.engine.config().webhooks.len(), 1);
+        let restored =
+            catdesk_core::config::load_config(&dir.path().join("data/config.json")).unwrap();
+        assert_eq!(restored.webhooks, app.engine.config().webhooks);
+        app.engine.stop();
+    }
+
+    #[tokio::test]
+    async fn failed_config_replace_preserves_webhook_and_secret_until_retry() {
+        use crate::ipc_server::dispatch_request;
+        use catdesk_core::ipc::IpcRequest;
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        let (app, dir) = make_test_app();
+        let key = "CatDeskDetector/webhooks/guard";
+        let save = |secret: &str| {
+            dispatch_request(
+                &app,
+                IpcRequest::WebhookAdd {
+                    name: "guard".into(),
+                    url: "http://192.0.2.20:38471".into(),
+                    kind: WebhookKind::Catguard,
+                    source_id: "cat-desk-detector".into(),
+                    ttl_seconds: 300,
+                    secret: Some(secret.into()),
+                },
+            )
+        };
+        assert!(save("original").ok);
+        let path = dir.path().join("data/config.json");
+        let before = std::fs::read(&path).unwrap();
+        // Windows permits reads but denies replacing the file while this handle is open.
+        let lock = std::fs::File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ.0)
+            .open(&path)
+            .unwrap();
+        let remove = || {
+            dispatch_request(
+                &app,
+                IpcRequest::WebhookRemove {
+                    name: "guard".into(),
+                },
+            )
+        };
+        assert!(!remove().ok);
+        assert_eq!(
+            app.secrets.read_plain_utf16(key).unwrap().as_deref(),
+            Some("original")
+        );
+        assert!(!save("replacement").ok);
+        assert_eq!(
+            app.secrets.read_plain_utf16(key).unwrap().as_deref(),
+            Some("original")
+        );
+        assert_eq!(app.engine.config().webhooks.len(), 1);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        drop(lock);
+        assert!(remove().ok);
+        assert!(app.secrets.read_plain_utf16(key).unwrap().is_none());
+        assert!(app.engine.config().webhooks.is_empty());
+        assert!(
+            catdesk_core::config::load_config(&path)
+                .unwrap()
+                .webhooks
+                .is_empty()
+        );
+        app.engine.stop();
     }
 
     #[tokio::test]

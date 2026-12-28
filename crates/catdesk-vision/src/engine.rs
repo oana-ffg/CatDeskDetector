@@ -380,17 +380,39 @@ impl DetectorEngine {
     where
         F: FnOnce(&mut DetectorConfig) -> Result<(), String>,
     {
+        self.update_config_then(mutate, |()| Ok(()))
+    }
+
+    /// Keep the writer lock through the external change. A failed save must not
+    /// touch credentials, and readers see the new config only after both succeed.
+    pub fn update_config_then<T>(
+        &self,
+        mutate: impl FnOnce(&mut DetectorConfig) -> Result<T, String>,
+        after_save: impl FnOnce(T) -> Result<(), String>,
+    ) -> Result<DetectorConfig, String> {
         let _write_guard = self
             .config_write_lock
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let mut next = self.config();
-        mutate(&mut next)?;
+        let pending = mutate(&mut next)?;
         next.validate().map_err(|e| e.to_string())?;
 
         // Build masks before writing to disk so invalid geometry never persists
         let masks = DeskMasks::from_config(&next, next.camera_width, next.camera_height);
         save_config(&next, &self.config_path).map_err(|e| e.to_string())?;
+
+        if let Err(error) = after_save(pending) {
+            // The previous config is still live. Restore it on disk for restarts too.
+            if let Err(rollback) = save_config(&self.config(), &self.config_path) {
+                let message = format!(
+                    "{error}. Restoring the previous configuration failed: {rollback}. Disk and running configuration differ."
+                );
+                tracing::error!("{message}");
+                return Err(message);
+            }
+            return Err(error);
+        }
 
         self.dispatcher.update_config(next.clone());
 

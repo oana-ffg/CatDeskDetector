@@ -312,7 +312,7 @@ pub fn dispatch_request(app: &AppShared, req: IpcRequest) -> IpcResponse {
             secret,
         } => {
             let target = WebhookTarget {
-                name: name.clone(),
+                name,
                 url,
                 kind,
                 enabled: true,
@@ -322,27 +322,8 @@ pub fn dispatch_request(app: &AppShared, req: IpcRequest) -> IpcResponse {
                 ttl_seconds,
                 secret_target: None,
             };
-            if let Err(e) = target.validate() {
-                return IpcResponse::err(e.to_string());
-            }
-            if let Some(sec) = secret {
-                let sec_clean = sec.trim_start_matches('\u{FEFF}').trim();
-                if !sec_clean.is_empty()
-                    && let Err(e) = app.secrets.write_plain_utf16(
-                        &target.effective_secret_target(),
-                        "CatDeskDetector Webhook",
-                        "HMAC shared secret for CatDeskDetector webhook",
-                        sec_clean,
-                    )
-                {
-                    return IpcResponse::err(format!("Failed storing webhook secret: {e}"));
-                }
-            }
-            match app.engine.update_config(|cfg| {
-                cfg.webhooks.retain(|h| h.name != name);
-                cfg.webhooks.push(target);
-            }) {
-                Ok(updated) => IpcResponse::ok(json!({ "webhooks": updated.webhooks })),
+            match app.save_webhook(target, secret.as_deref()) {
+                Ok(webhooks) => IpcResponse::ok(json!({ "webhooks": webhooks })),
                 Err(e) => IpcResponse::err(e),
             }
         }
