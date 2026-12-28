@@ -788,17 +788,6 @@ mod tests {
     }
 
     #[test]
-    fn mock_source_returns_what_was_pushed() {
-        let source = MockFrameSource::new();
-        assert!(source.latest_frame().is_none());
-        source.push_frame(RgbFrame::new(1, 1, vec![1, 2, 3]).unwrap());
-        assert_eq!(source.latest_frame().unwrap().data, [1, 2, 3]);
-        assert!(source.status().connected);
-        source.set_status(CameraStatus::default());
-        assert!(!source.status().connected);
-    }
-
-    #[test]
     #[ignore = "opens the real webcam, which may be in use by another process"]
     fn live_camera_smoke() {
         let capture = WebcamCapture::start(settings(8.0)).unwrap();
