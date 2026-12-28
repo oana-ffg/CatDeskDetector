@@ -21,6 +21,7 @@ use thiserror::Error;
 use uuid::Uuid;
 
 const RECENT_COMPARISONS: usize = 500;
+const RECENT_SNAPSHOTS: usize = 200;
 /// Confidence from which a model counts as having at least suspected a cat.
 const LOW_CONFIDENCE: f64 = 0.15;
 const ID_LENGTH: usize = 10;
@@ -145,6 +146,7 @@ pub struct LoggerStore {
 #[derive(Default)]
 struct State {
     recent: VecDeque<Value>,
+    recent_snapshots: VecDeque<Value>,
     /// For each comparison, which models saw a cat on the desk.
     verdicts: HashMap<String, Vec<(String, bool)>>,
     reviews: HashMap<String, Review>,
@@ -346,13 +348,28 @@ impl LoggerStore {
     /// from memory, which holds the last 500.
     pub fn recent_comparisons(&self, limit: usize) -> Vec<Value> {
         let state = self.lock();
-        state
-            .recent
+        Self::collect_with_reviews(&state.recent, &state.reviews, limit)
+    }
+
+    /// The latest comparisons that saved an annotated snapshot, newest first, each
+    /// with its `review` or `null`. Served from a dedicated 200-entry ring so
+    /// imageless rows cannot push real snapshots out of the gallery.
+    pub fn recent_snapshot_comparisons(&self, limit: usize) -> Vec<Value> {
+        let state = self.lock();
+        Self::collect_with_reviews(&state.recent_snapshots, &state.reviews, limit)
+    }
+
+    fn collect_with_reviews(
+        source: &VecDeque<Value>,
+        reviews: &HashMap<String, Review>,
+        limit: usize,
+    ) -> Vec<Value> {
+        source
             .iter()
             .rev()
             .take(limit)
             .map(|record| {
-                let review = record["id"].as_str().and_then(|id| state.reviews.get(id));
+                let review = record["id"].as_str().and_then(|id| reviews.get(id));
                 let mut record = record.clone();
                 record["review"] = json!(review);
                 record
@@ -524,6 +541,15 @@ impl State {
         }
         if let Some(id) = record["id"].as_str() {
             self.verdicts.insert(id.to_owned(), verdicts);
+        }
+        if record["snapshot_annotated"]
+            .as_str()
+            .is_some_and(|name| !name.is_empty())
+        {
+            if self.recent_snapshots.len() == RECENT_SNAPSHOTS {
+                self.recent_snapshots.pop_front();
+            }
+            self.recent_snapshots.push_back(record.clone());
         }
         if self.recent.len() == RECENT_COMPARISONS {
             self.recent.pop_front();
@@ -867,6 +893,52 @@ mod tests {
                 .set_review_label("0", ReviewLabel::Uncertain, None)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn recent_snapshot_comparisons_skips_imageless_rows_and_survives_restart() {
+        let dir = TempDir::new().unwrap();
+        let mut rows = String::new();
+        // Seed more than RECENT_SNAPSHOTS snapshot rows, then more than RECENT_COMPARISONS
+        // imageless rows so the test proves the dedicated snapshot ring is both bounded
+        // and insulated from imageless traffic evicting the main recent buffer.
+        for n in 0..(RECENT_SNAPSHOTS + 5) {
+            rows.push_str(&format!(
+                "{{\"id\":\"snap{n:06}\",\"snapshot_annotated\":\"{n}_annot.jpg\",\"models\":{{}}}}\n"
+            ));
+        }
+        for n in 0..(RECENT_COMPARISONS + 5) {
+            rows.push_str(&format!(
+                "{{\"id\":\"text{n:06}\",\"snapshot_annotated\":null,\"models\":{{}}}}\n"
+            ));
+        }
+        fs::write(dir.path().join("comparisons.jsonl"), rows).unwrap();
+
+        let store = LoggerStore::open(dir.path()).unwrap();
+        let newest_snap_id = format!("snap{:06}", RECENT_SNAPSHOTS + 4);
+        store
+            .set_review_label(
+                &newest_snap_id,
+                ReviewLabel::TruePositive,
+                Some("on desk".into()),
+            )
+            .unwrap();
+
+        // Main recent buffer holds only imageless rows now, yet snapshots are preserved.
+        assert!(
+            store
+                .recent_comparisons(RECENT_COMPARISONS)
+                .iter()
+                .all(|r| r["snapshot_annotated"].is_null())
+        );
+        let snaps = store.recent_snapshot_comparisons(usize::MAX);
+        assert_eq!(snaps.len(), RECENT_SNAPSHOTS);
+        assert_eq!(snaps[0]["id"], newest_snap_id);
+        assert_eq!(snaps[0]["review"]["label"], "true_positive");
+        assert_eq!(snaps[RECENT_SNAPSHOTS - 1]["id"], "snap000005");
+
+        let reopened = LoggerStore::open(dir.path()).unwrap();
+        assert_eq!(reopened.recent_snapshot_comparisons(usize::MAX), snaps);
     }
 
     #[test]

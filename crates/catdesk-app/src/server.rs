@@ -1175,11 +1175,25 @@ async fn events_handler(
     }
 }
 
+#[derive(Deserialize)]
+struct ComparisonsQuery {
+    #[serde(default = "default_limit")]
+    limit: usize,
+    #[serde(default)]
+    with_snapshots: bool,
+}
+
 async fn comparisons_handler(
     State(app): State<Arc<AppShared>>,
-    Query(q): Query<LimitQuery>,
+    Query(q): Query<ComparisonsQuery>,
 ) -> Json<Vec<Value>> {
-    Json(app.engine.logger().recent_comparisons(q.limit.clamp(1, 200)))
+    let limit = q.limit.clamp(1, 200);
+    let rows = if q.with_snapshots {
+        app.engine.logger().recent_snapshot_comparisons(limit)
+    } else {
+        app.engine.logger().recent_comparisons(limit)
+    };
+    Json(rows)
 }
 
 #[derive(Deserialize)]

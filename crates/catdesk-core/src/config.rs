@@ -299,9 +299,7 @@ pub fn detect_local_lan_ip() -> Option<String> {
 
 pub fn default_allowed_hosts() -> Vec<String> {
     let mut hosts = vec!["127.0.0.1".to_string(), "localhost".to_string()];
-    if let Ok(name) = std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-    {
+    if let Ok(name) = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")) {
         let low = name.trim().to_ascii_lowercase();
         if !low.is_empty() {
             for candidate in [low.clone(), format!("{low}.local")] {
@@ -558,6 +556,15 @@ impl DetectorConfig {
         } else {
             "127.0.0.1"
         }
+    }
+
+    pub fn active_inference_crop(&self) -> Option<&RectNorm> {
+        self.use_inference_crop.then_some(&self.inference_crop)
+    }
+
+    /// Bottom edge of the active inference area (`inference_crop.y2`, or `1.0` for the full frame).
+    pub fn inference_crop_bottom(&self) -> f64 {
+        self.active_inference_crop().map_or(1.0, |c| c.y2)
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
@@ -841,5 +848,18 @@ mod tests {
         let mut hook = sample_webhook(WebhookKind::Catguard);
         hook.secret_target = Some("CatDeskDetector/webhooks/other".into());
         assert!(hook.validate().is_err());
+    }
+
+    #[test]
+    fn inference_crop_bottom_tracks_crop_toggle() {
+        let mut cfg = DetectorConfig::default();
+        cfg.inference_crop.y2 = 0.88;
+        cfg.use_inference_crop = true;
+        assert_eq!(cfg.active_inference_crop(), Some(&cfg.inference_crop));
+        assert_eq!(cfg.inference_crop_bottom(), 0.88);
+
+        cfg.use_inference_crop = false;
+        assert_eq!(cfg.active_inference_crop(), None);
+        assert_eq!(cfg.inference_crop_bottom(), 1.0);
     }
 }
