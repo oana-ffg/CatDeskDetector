@@ -13,8 +13,8 @@ use crate::overlay::{
 };
 use catdesk_core::config::{DetectorConfig, PointNorm, save_config};
 use catdesk_core::geometry::{
-    DeskMasks, EvaluatedDetection, RawDetection, SegMask, compute_desk_motion_score,
-    evaluate_detections, is_aspect_mismatch,
+    DeskMasks, EvaluatedDetection, RawDetection, compute_desk_motion_score, evaluate_detections,
+    is_aspect_mismatch,
 };
 use catdesk_core::issue::{ErrorCounts, StatusSummary};
 use catdesk_core::logger_store::{
@@ -828,11 +828,8 @@ impl DetectorEngine {
                 xyxy_norm: d.xyxy_norm,
                 confidence: d.confidence,
                 label: d.label.clone(),
-                mask_norm: d.seg_mask.as_ref().map(|m| SegMask {
-                    width: m.width,
-                    height: m.height,
-                    data: m.data.clone(),
-                }),
+                mask_norm: d.seg_mask.clone(),
+                person_supported: d.person_supported,
             })
             .collect();
 
