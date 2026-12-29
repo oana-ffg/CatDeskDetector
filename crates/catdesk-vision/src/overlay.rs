@@ -516,6 +516,7 @@ mod tests {
             class_id: 15,
             label: "cat".into(),
             seg_mask: None,
+            person_supported: false,
         }
     }
 

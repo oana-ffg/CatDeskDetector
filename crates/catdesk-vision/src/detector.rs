@@ -4,6 +4,7 @@ use crate::camera::{RgbFrame, luma};
 use crate::error::VisionError;
 use crate::resample::{RgbView, resize_bilinear};
 use catdesk_core::config::{ModelSpec, RectNorm};
+pub use catdesk_core::geometry::SegMask as VisionSegMask;
 use ort::environment::Environment;
 use ort::ep;
 use ort::session::Session;
@@ -16,6 +17,8 @@ use std::time::Instant;
 /// COCO class index of "cat", the only class reported.
 const CAT_CLASS: usize = 15;
 const CAT_LABEL: &str = "cat";
+const PERSON_CLASS: usize = 0;
+const MIN_PERSON_CONFIDENCE: f64 = 0.4;
 const NMS_IOU: f64 = 0.45;
 const LETTERBOX_GREY: u8 = 114;
 /// CPU inference shares the machine with whatever else is running, so it never takes every core.
@@ -32,15 +35,6 @@ static ENVIRONMENT: LazyLock<Result<Environment, String>> = LazyLock::new(|| {
         .map_err(|e| e.to_string())
 });
 
-/// Binary mask covering exactly the detection's `xyxy_norm` box.
-#[derive(Debug, Clone)]
-pub struct VisionSegMask {
-    pub width: u32,
-    pub height: u32,
-    /// Row-major, 0 or 255.
-    pub data: Vec<u8>,
-}
-
 #[derive(Debug, Clone)]
 pub struct VisionDetection {
     /// `[x1, y1, x2, y2]` in full-frame coordinates, each in `[0, 1]`.
@@ -49,6 +43,8 @@ pub struct VisionDetection {
     pub class_id: i32,
     pub label: String,
     pub seg_mask: Option<VisionSegMask>,
+    /// A person appears to be supporting this cat. Person masks stay local to decoding.
+    pub person_supported: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -144,6 +140,7 @@ impl OnnxCatDetector {
             model = spec.name,
             %backend,
             architecture = ?detector.layout.architecture,
+            has_person_masks = detector.layout.has_person_masks,
             "loaded detector"
         );
         Ok(detector)
@@ -241,6 +238,7 @@ struct Tensor {
 #[derive(Debug, Clone, PartialEq)]
 struct ModelLayout {
     architecture: ModelArchitecture,
+    has_person_masks: bool,
     input_width: usize,
     input_height: usize,
 }
@@ -277,9 +275,17 @@ impl ModelLayout {
             })
             .collect::<Result<_, _>>()?;
         let metadata = session.metadata().map_err(|e| e.to_string())?;
-        if let Some(names) = metadata.custom("names")
-            && !names.contains(&format!("{CAT_CLASS}: '{CAT_LABEL}'"))
-        {
+        let names = metadata.custom("names");
+        let has_class = |id: usize, label: &str| {
+            let expected = format!("{id}: '{label}'");
+            names.as_ref().is_some_and(|names| {
+                names
+                    .trim_matches(['{', '}'])
+                    .split(',')
+                    .any(|entry| entry.trim() == expected)
+            })
+        };
+        if names.is_some() && !has_class(CAT_CLASS, CAT_LABEL) {
             return Err(format!(
                 "class {CAT_CLASS} is not '{CAT_LABEL}'; a COCO model is required"
             ));
@@ -287,6 +293,8 @@ impl ModelLayout {
         let architecture = classify(&outputs, metadata.custom("head").as_deref())?;
         Ok(Self {
             architecture,
+            has_person_masks: architecture == ModelArchitecture::YoloSegment
+                && has_class(PERSON_CLASS, "person"),
             input_width,
             input_height,
         })
@@ -327,32 +335,60 @@ impl ModelLayout {
                 min_confidence,
             ),
             ModelArchitecture::YoloDetect => {
-                suppress_overlaps(decode_yolo(&outputs[0], 0, min_confidence))
+                suppress_overlaps(decode_yolo(&outputs[0], 0, CAT_CLASS, min_confidence))
             }
             ModelArchitecture::YoloSegment => suppress_overlaps(decode_yolo(
                 &outputs[0],
                 outputs[1].shape[1],
+                CAT_CLASS,
                 min_confidence,
             )),
         };
         candidates.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
+        if candidates.is_empty() {
+            return Vec::new();
+        }
+        let mask = |candidate: &Candidate, visible| {
+            let scale = [
+                outputs[1].shape[3] as f64 / self.input_width as f64,
+                outputs[1].shape[2] as f64 / self.input_height as f64,
+            ];
+            segment(&candidate.mask_coefficients, &outputs[1], visible, scale)
+        };
+        // Separate NMS so the person holding a cat cannot suppress the cat itself.
+        let mut people = Vec::new();
+        if self.has_person_masks {
+            for person in suppress_overlaps(decode_yolo(
+                &outputs[0],
+                outputs[1].shape[1],
+                PERSON_CLASS,
+                MIN_PERSON_CONFIDENCE,
+            )) {
+                if let Some(visible) = mapping.clip_to_content(person.xyxy) {
+                    people.push(PersonMask {
+                        bounds: mapping.to_frame(visible),
+                        mask: mask(&person, visible),
+                    });
+                }
+            }
+        }
         candidates
             .into_iter()
             .filter_map(|candidate| {
                 let visible = mapping.clip_to_content(candidate.xyxy)?;
-                let seg_mask = (self.architecture == ModelArchitecture::YoloSegment).then(|| {
-                    let scale = [
-                        outputs[1].shape[3] as f64 / self.input_width as f64,
-                        outputs[1].shape[2] as f64 / self.input_height as f64,
-                    ];
-                    segment(&candidate.mask_coefficients, &outputs[1], visible, scale)
+                let xyxy_norm = mapping.to_frame(visible);
+                let seg_mask = (self.architecture == ModelArchitecture::YoloSegment)
+                    .then(|| mask(&candidate, visible));
+                let person_supported = seg_mask.as_ref().is_some_and(|cat| {
+                    !people.is_empty() && supported_by_person(xyxy_norm, cat, &people)
                 });
                 Some(VisionDetection {
-                    xyxy_norm: mapping.to_frame(visible),
+                    xyxy_norm,
                     confidence: candidate.confidence,
                     class_id: CAT_CLASS as i32,
                     label: CAT_LABEL.into(),
                     seg_mask,
+                    person_supported,
                 })
             })
             .collect()
@@ -594,18 +630,22 @@ fn decode_rtdetr(
         .collect()
 }
 
-/// Anchors whose best class is "cat". As in Ultralytics, an anchor that looks more like another
-/// class is not a cat, whatever its cat score.
-fn decode_yolo(output: &Tensor, coefficient_count: usize, min_confidence: f64) -> Vec<Candidate> {
+/// Keep only anchors where the requested class has the highest score.
+fn decode_yolo(
+    output: &Tensor,
+    coefficient_count: usize,
+    class: usize,
+    min_confidence: f64,
+) -> Vec<Candidate> {
     let (channels, anchors) = (output.shape[1], output.shape[2]);
     let coefficients_start = channels - coefficient_count;
     let value = |channel: usize, anchor: usize| output.data[channel * anchors + anchor];
     (0..anchors)
         .filter_map(|anchor| {
-            let score = value(4 + CAT_CLASS, anchor);
-            let is_cat = f64::from(score) >= min_confidence
+            let score = value(4 + class, anchor);
+            let matches = f64::from(score) >= min_confidence
                 && (4..coefficients_start).all(|channel| value(channel, anchor) <= score);
-            is_cat.then(|| Candidate {
+            matches.then(|| Candidate {
                 xyxy: center_to_corners([0, 1, 2, 3].map(|c| f64::from(value(c, anchor)))),
                 confidence: f64::from(score),
                 mask_coefficients: (coefficients_start..channels)
@@ -694,6 +734,61 @@ fn segment(
     }
 }
 
+struct PersonMask {
+    bounds: [f64; 4],
+    mask: VisionSegMask,
+}
+
+impl PersonMask {
+    /// Allow a small gap for imprecise fur boundaries, then require an
+    /// uninterrupted strip of person below it. A wrist alone is too thin.
+    fn supports(&self, x: f64, y: f64) -> bool {
+        let (near, far) = (y + 0.015, y + 0.06);
+        let [left, top, right, bottom] = self.bounds;
+        if !(left..right).contains(&x) || near < top || far >= bottom {
+            return false;
+        }
+        let col = ((x - left) / (right - left) * f64::from(self.mask.width)) as usize;
+        let row = |y: f64| ((y - top) / (bottom - top) * f64::from(self.mask.height)) as usize;
+        (row(near)..=row(far)).all(|r| self.mask.data[r * self.mask.width as usize + col] != 0)
+    }
+}
+
+/// A lap or arms follow the underside of the visible cat. A person behind a
+/// keyboard can overlap its bounding box without touching that silhouette.
+fn supported_by_person(
+    [left, top, right, bottom]: [f64; 4],
+    cat: &VisionSegMask,
+    people: &[PersonMask],
+) -> bool {
+    let width = cat.width as usize;
+    let mut edge: Vec<_> = (0..width)
+        .filter_map(|x| {
+            let y = cat.data.chunks_exact(width).rposition(|row| row[x] != 0)?;
+            Some((x, y))
+        })
+        .collect();
+    // Use the lower half of the outline, ignoring shoulders and the top of
+    // an arched back. Include ties so a flat edge has no left/right bias.
+    if edge.is_empty() {
+        return false;
+    }
+    let middle = edge.len() / 2;
+    let (_, &mut (_, median), _) = edge.select_nth_unstable_by_key(middle, |&(_, y)| y);
+    edge.retain(|&(_, y)| y >= median);
+    people.iter().any(|person| {
+        let supported = edge
+            .iter()
+            .filter(|&&(col, row)| {
+                let x = left + (col as f64 + 0.5) * (right - left) / f64::from(cat.width);
+                let y = top + (row + 1) as f64 * (bottom - top) / f64::from(cat.height);
+                person.supports(x, y)
+            })
+            .count();
+        supported as f64 / edge.len() as f64 >= 0.8
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -702,6 +797,7 @@ mod tests {
     fn layout(architecture: ModelArchitecture) -> ModelLayout {
         ModelLayout {
             architecture,
+            has_person_masks: architecture == ModelArchitecture::YoloSegment,
             input_width: 640,
             input_height: 640,
         }
@@ -880,7 +976,7 @@ mod tests {
                 yolo_box(300.0, 300.0, 50.0, 60.0, &[(15, 0.1)]),
             ],
         );
-        let kept = suppress_overlaps(decode_yolo(&output, 0, 0.15));
+        let kept = suppress_overlaps(decode_yolo(&output, 0, CAT_CLASS, 0.15));
         let confidences: Vec<f32> = kept.iter().map(|c| c.confidence as f32).collect();
         assert_eq!(confidences, [0.8, 0.6]);
         assert_close(kept[0].xyxy, [75.0, 170.0, 125.0, 230.0]);
@@ -916,6 +1012,93 @@ mod tests {
             assert!(row[..100].iter().all(|&v| v == 255));
             assert!(row[100..].iter().all(|&v| v == 0));
         }
+    }
+
+    #[test]
+    fn person_masks_are_context_only_and_support_is_per_cat() {
+        let column = |x, y, w, h, class, score| {
+            let mut values = yolo_box(x, y, w, h, &[(class, score)]);
+            values.push((84, 1.0));
+            values
+        };
+        let outputs = [
+            yolo_output(
+                85,
+                &[
+                    column(150., 320., 120., 160., CAT_CLASS, 0.85),
+                    column(440., 320., 120., 160., CAT_CLASS, 0.7),
+                    // High IoU with the first cat. Class-agnostic NMS would drop it.
+                    column(150., 345., 140., 210., PERSON_CLASS, 0.9),
+                    column(440., 345., 140., 210., PERSON_CLASS, 0.25),
+                ],
+            ),
+            Tensor {
+                shape: vec![1, 1, 2, 2],
+                data: vec![1.; 4],
+            },
+        ];
+        let mapping = InputMapping {
+            content: [0., 140., 640., 500.],
+            crop: [0.04, 0.24, 1., 0.98],
+        };
+        let mut layout = layout(ModelArchitecture::YoloSegment);
+        let cats = layout.decode(&outputs, &mapping, 0.15);
+        assert_eq!(cats.len(), 2);
+        assert!(cats[0].person_supported);
+        assert!(!cats[1].person_supported);
+        layout.has_person_masks = false;
+        assert!(!layout.decode(&outputs, &mapping, 0.15)[0].person_supported);
+    }
+
+    #[test]
+    fn support_requires_a_broad_continuous_person_below_the_actual_fur() {
+        let mut cat = VisionSegMask {
+            width: 10,
+            height: 10,
+            data: vec![255; 100],
+        };
+        // The visible cat ends at y=0.6. Its box extends farther down.
+        cat.data[50..].fill(0);
+        let bbox = [0.25, 0.5, 0.75, 0.7];
+        let person = |bounds| PersonMask {
+            bounds,
+            mask: VisionSegMask {
+                width: 10,
+                height: 10,
+                data: vec![255; 100],
+            },
+        };
+        let supported = |people: &[PersonMask]| supported_by_person(bbox, &cat, people);
+        assert!(supported(&[person([0.25, 0.6, 0.75, 0.9])]));
+        assert!(!supported(&[person([0.25, 0.63, 0.75, 0.9])])); // desk gap
+        assert!(!supported(&[person([0.25, 0.6, 0.75, 0.64])])); // wrist
+        let mut wrist_and_lap = person([0.25, 0.6, 0.75, 0.8]);
+        wrist_and_lap.mask.data[10..20].fill(0); // desk between wrist and lap
+        assert!(!supported(&[wrist_and_lap]));
+        assert!(!supported(&[
+            person([0.25, 0.6, 0.5, 0.9]),
+            person([0.5, 0.6, 0.75, 0.9])
+        ]));
+        let mut partial = person([0.25, 0.6, 0.75, 0.9]);
+        for row in partial.mask.data.as_chunks_mut::<10>().0 {
+            row[..3].fill(0);
+        }
+        assert!(!supported(&[partial]));
+        // A raised shoulder should not count against the supported lower half.
+        for row in &mut cat.data.as_chunks_mut::<10>().0[2..5] {
+            row[..5].fill(0);
+        }
+        assert!(supported_by_person(
+            bbox,
+            &cat,
+            &[person([0.5, 0.6, 0.75, 0.9])]
+        ));
+        cat.data.fill(0);
+        assert!(!supported_by_person(
+            bbox,
+            &cat,
+            &[person([0., 0., 1., 1.])]
+        ));
     }
 
     #[test]

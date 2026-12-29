@@ -13,6 +13,7 @@ All inference runs 100% locally — no webcam frames ever leave your machine.
   - Runs on any DirectX 12 GPU via DirectML (NVIDIA, AMD, Intel) with a tiny GPU footprint so you can keep gaming while it watches the desk.
   - Supports **RT-DETR** (`rtdetr-l.onnx`), **YOLO Detect** (`yolo11m.onnx`), and **YOLO Instance Segmentation** (`yolo11m-seg.onnx`) with shadow-model side-by-side calibration scoreboard.
   - Asymmetric Schmitt trigger (fast-on, debounced-off) so curled-up or partially occluded cats don't flicker.
+  - When a COCO YOLO segmentation model is primary, the detector checks for a person directly beneath each cat's visible outline. Cats that appear to be held or sitting on a lap remain visible but don't trigger keyboard locks. A second cat on the desk can still trigger a lock. This uses the same inference pass and discards person masks after each frame. A person hiding a cat's paws can make a desk cat look like a lap cat.
 - **Notifications & Webhooks**
   - **Pushover** text-only alerts (images are never sent) with credentials stored in Windows Credential Manager.
   - **CatGuard HMAC-SHA256 webhooks** (`POST /v1/guard` with 300 s leases refreshed every 120 s while active, plus signed `GET /v1/status` test) to automatically lock keyboards on macOS or Windows.

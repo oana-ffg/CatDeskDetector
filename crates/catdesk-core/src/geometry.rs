@@ -135,6 +135,7 @@ pub struct RawDetection {
     pub confidence: f64,
     pub label: String,
     pub mask_norm: Option<SegMask>,
+    pub person_supported: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -143,6 +144,9 @@ pub struct EvaluatedDetection {
     pub confidence: f64,
     pub label: String,
     pub on_desk: bool,
+    /// Cat appears to rest on a person, even if it projects onto a desk zone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub person_supported: bool,
     /// Fraction of the measured area that lies on the desk, rounded to 4 decimals.
     pub overlap: f64,
     /// What `overlap` was measured on: `seg_bottom_band`, `seg_crop_truncated`,
@@ -185,13 +189,16 @@ pub fn evaluate_detections(
         .iter()
         .map(|detection| {
             let area = MeasuredArea::of(detection, crop_bottom_norm);
-            let (overlap, on_desk) = area.score(&desk, detection.xyxy_norm, min_overlap);
+            let (overlap, desk_hit) = area.score(&desk, detection.xyxy_norm, min_overlap);
+            let on_desk = desk_hit && !detection.person_supported;
             let mut zones = Vec::new();
             if on_desk {
                 zones.push("desk".to_owned());
             }
             for (name, zone) in &extras {
-                if area.score(zone, detection.xyxy_norm, min_overlap).1 {
+                if !detection.person_supported
+                    && area.score(zone, detection.xyxy_norm, min_overlap).1
+                {
                     zones.push((*name).clone());
                 }
             }
@@ -200,6 +207,7 @@ pub fn evaluate_detections(
                 confidence: detection.confidence,
                 label: detection.label.clone(),
                 on_desk,
+                person_supported: detection.person_supported,
                 overlap: (overlap * 10_000.0).round() / 10_000.0,
                 method: area.method().to_owned(),
                 zones,
@@ -463,6 +471,7 @@ mod tests {
             confidence: 0.9,
             label: "cat".to_owned(),
             mask_norm,
+            person_supported: false,
         }
     }
 
@@ -820,6 +829,29 @@ mod tests {
             let res = evaluate(cat(bbox, Some(seg.clone())), &desk, 0.85);
             assert_eq!(res.method, "seg_bottom_band", "{bbox:?}");
         }
+    }
+
+    #[test]
+    fn lap_cat_keeps_its_overlap_but_only_the_desk_cat_activates_zones() {
+        let mut masks = masks(rect_polygon(0.0, 0.5, 1.0, 0.8));
+        masks
+            .extra_masks
+            .push(("keyboard".into(), masks.desk_mask.clone()));
+        let mask = SegMask {
+            width: 4,
+            height: 4,
+            data: vec![255; 16],
+        };
+        let mut lap = cat([0.3, 0.56, 0.45, 0.7], Some(mask.clone()));
+        lap.person_supported = true;
+        let desk = cat([0.5, 0.56, 0.7, 0.7], Some(mask));
+        let results = evaluate_detections(&[lap, desk], &masks, 0.15, 0.98);
+        assert_eq!(results[0].overlap, 1.0);
+        assert!(results[0].person_supported);
+        assert!(!results[0].on_desk);
+        assert!(results[0].zones.is_empty());
+        assert!(results[1].on_desk);
+        assert_eq!(results[1].zones, ["desk", "keyboard"]);
     }
 
     #[test]
