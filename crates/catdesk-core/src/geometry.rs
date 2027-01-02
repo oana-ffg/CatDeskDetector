@@ -611,8 +611,11 @@ mod tests {
             [0.6, 0.6, 0.4, 0.4],
             [1.2, 1.2, 1.5, 1.5],
             [f64::NAN; 4],
+            [f64::NAN, 0.0, 0.5, 1.0],
+            [0.0, f64::NAN, 0.5, 0.8],
         ] {
-            assert_eq!(evaluate(cat(bbox, None), &masks, 1.0).overlap, 0.0);
+            let res = evaluate(cat(bbox, None), &masks, 1.0);
+            assert_eq!((res.overlap, res.on_desk), (0.0, false), "{bbox:?}");
         }
     }
 
