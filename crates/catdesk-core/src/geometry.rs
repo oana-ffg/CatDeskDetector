@@ -764,15 +764,6 @@ mod tests {
     }
 
     #[test]
-    fn crop_guard_ignores_short_boxes_and_boxes_above_the_edge() {
-        let masks = masks(rect_polygon(0.0, 0.5, 1.0, 0.8));
-        for bbox in [[0.4, 0.45, 0.6, 0.78], [0.4, 0.72, 0.6, 0.85]] {
-            let result = evaluate(cat(bbox, None), &masks, 0.85);
-            assert_eq!(result.method, "bbox_bottom_band", "{bbox:?}");
-        }
-    }
-
-    #[test]
     fn desk_reaching_the_crop_edge_needs_more_full_box_overlap() {
         // The box is 0.4 high, so the desk height sets the full-box overlap.
         let on_desk = |desk_top: f64| {

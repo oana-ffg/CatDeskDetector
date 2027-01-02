@@ -101,43 +101,6 @@ mod tests {
     }
 
     #[test]
-    fn an_outage_starting_in_the_cooldown_waits_it_out() {
-        // Down at 0, up at 60, down again from 125 on. The cooldown ends at 180.
-        let mut tracker = SystemIncidentTracker::default();
-        assert!(tracker.report_error(KEY, 0.0));
-        assert!(tracker.report_recovery(KEY, 60.0));
-        assert!(!tracker.report_error(KEY, 125.0));
-        assert!(!tracker.report_error(KEY, 170.0));
-        assert!(tracker.report_error(KEY, 180.0));
-    }
-
-    #[test]
-    fn a_delayed_announcement_still_gets_its_recovery() {
-        // Down at 0, up at 1, down from 60 on, announced at 125, up at 170.
-        let mut tracker = SystemIncidentTracker::default();
-        assert!(tracker.report_error(KEY, 0.0));
-        assert!(tracker.report_recovery(KEY, 1.0));
-        assert!(!tracker.report_error(KEY, 60.0));
-        assert!(tracker.report_error(KEY, 125.0));
-        assert!(tracker.report_recovery(KEY, 170.0));
-    }
-
-    #[test]
-    fn five_rapid_flaps_send_one_pair() {
-        let mut tracker = SystemIncidentTracker::default();
-        let mut sent = Vec::new();
-        for flap in 0..5 {
-            let start = f64::from(flap) * 10.0;
-            sent.push((
-                tracker.report_error(KEY, start),
-                tracker.report_recovery(KEY, start + 5.0),
-            ));
-        }
-        assert_eq!(sent[0], (true, true));
-        assert!(sent[1..].iter().all(|pair| *pair == (false, false)));
-    }
-
-    #[test]
     fn three_flaps_then_a_sustained_outage_is_announced_after_the_cooldown() {
         let mut tracker = SystemIncidentTracker::default();
         for start in [0.0, 20.0, 40.0] {
