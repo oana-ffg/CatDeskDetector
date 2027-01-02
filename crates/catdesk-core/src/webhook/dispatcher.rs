@@ -376,7 +376,14 @@ impl Channel {
         thread::Builder::new()
             .name(name.to_owned())
             .spawn(move || {
+                struct ResetOnExit(Arc<AtomicUsize>);
+                impl Drop for ResetOnExit {
+                    fn drop(&mut self) {
+                        self.0.store(0, Ordering::Release);
+                    }
+                }
                 let _running = running;
+                let _reset = ResetOnExit(Arc::clone(&unfinished));
                 for job in std::iter::once(first).chain(queue) {
                     let result = sender.deliver(&job.notification);
                     sender.finish(job.event_id.as_deref(), &result);
@@ -986,6 +993,7 @@ mod tests {
         };
         let disabled = WebhookTarget {
             enabled: false,
+            events: vec!["unknown".to_owned()],
             ..webhook("disabled", WebhookKind::Generic)
         };
         let hooks = vec![
@@ -1051,6 +1059,52 @@ mod tests {
         send();
         assert!(dispatcher.shutdown(WAIT));
         assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn a_panicking_catguard_delivery_clears_pending_so_the_channel_recovers() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&calls);
+        let secrets = MemorySecretStore::new();
+        secrets
+            .write_plain_utf16("CatDeskDetector/webhooks/guard", "", "", "shared secret")
+            .unwrap();
+        let transport = Arc::new(StubTransport::new(accept));
+        let dispatcher = NotificationDispatcher::new(
+            DetectorConfig {
+                pushover_enabled: false,
+                webhooks: vec![webhook("guard", WebhookKind::Catguard)],
+                ..DetectorConfig::default()
+            },
+            Arc::new(secrets),
+            transport.clone(),
+            RetryPolicy::default(),
+            Arc::new(move |_, _| {
+                assert_ne!(counter.fetch_add(1, Ordering::Relaxed), 0, "first call");
+            }),
+        );
+        let now = dispatcher.now();
+        dispatcher.enqueue_transition("e1", &transition("cat_on_desk"), "m", &[]);
+        let deadline = Instant::now() + WAIT;
+        while dispatcher.has_pending("webhook:guard") {
+            assert!(
+                Instant::now() < deadline,
+                "pending remained stuck after panic"
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+        // A due CatGuard refresh must not be suppressed by a dead worker's pending count.
+        dispatcher.refresh_catguard_leases_at(now + 600.0);
+        assert!(dispatcher.shutdown(WAIT));
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+        let requests = transport.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].url.path(), "/hook/v1/guard");
+        assert_eq!(body(&requests[0])["action"], "on");
+        assert_eq!(body(&requests[0])["overrideBypass"], true);
+        assert_eq!(requests[1].url.path(), "/hook/v1/guard");
+        assert_eq!(body(&requests[1])["action"], "on");
+        assert_eq!(body(&requests[1])["overrideBypass"], false);
     }
 
     #[test]

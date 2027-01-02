@@ -264,6 +264,14 @@ struct PixelSpan {
 impl Grid {
     /// The pixels touched by a normalized rectangle, clamped to the grid.
     fn span(self, [x1, y1, x2, y2]: [f64; 4]) -> PixelSpan {
+        if [x1, y1, x2, y2].iter().any(|v| v.is_nan()) {
+            return PixelSpan {
+                x1: 0,
+                y1: 0,
+                x2: 0,
+                y2: 0,
+            };
+        }
         let pixel = |value: f64, size: usize| (value.max(0.0) as usize).min(size);
         let (w, h) = (self.width as f64, self.height as f64);
         let (x1, y1) = (
@@ -603,8 +611,11 @@ mod tests {
             [0.6, 0.6, 0.4, 0.4],
             [1.2, 1.2, 1.5, 1.5],
             [f64::NAN; 4],
+            [f64::NAN, 0.0, 0.5, 1.0],
+            [0.0, f64::NAN, 0.5, 0.8],
         ] {
-            assert_eq!(evaluate(cat(bbox, None), &masks, 1.0).overlap, 0.0);
+            let res = evaluate(cat(bbox, None), &masks, 1.0);
+            assert_eq!((res.overlap, res.on_desk), (0.0, false), "{bbox:?}");
         }
     }
 
@@ -736,8 +747,14 @@ mod tests {
         let b = evaluate(cat([0.3, 0.4, 0.7, 0.6], Some(mirrored)), &right_desk, 1.0);
         assert_eq!(a.overlap, b.overlap);
 
-        // Degenerate / NaN boxes with a segmentation mask must score zero without panicking.
-        for bbox in [[0.5, 0.5, 0.5, 0.5], [0.6, 0.6, 0.4, 0.4], [f64::NAN; 4]] {
+        // Degenerate / NaN boxes (including partial NaN) with a segmentation mask must score zero without panicking.
+        for bbox in [
+            [0.5, 0.5, 0.5, 0.5],
+            [0.6, 0.6, 0.4, 0.4],
+            [f64::NAN; 4],
+            [f64::NAN, 0.0, 0.5, 1.0],
+            [0.0, 0.0, f64::NAN, 1.0],
+        ] {
             let res = evaluate(cat(bbox, Some(single_row.clone())), &left_desk, 0.98);
             assert_eq!(res.overlap, 0.0);
             assert!(!res.on_desk);
