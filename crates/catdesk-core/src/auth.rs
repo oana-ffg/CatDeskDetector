@@ -137,14 +137,17 @@ impl AuthRecord {
         let Some((payload, signature)) = token.rsplit_once('.') else {
             return false;
         };
-        let Some((expires, _nonce)) = payload.split_once('.') else {
+        let Some((expires, nonce)) = payload.split_once('.') else {
             return false;
         };
+        if nonce.is_empty() {
+            return false;
+        }
         let Ok(signature) = hex::decode(signature) else {
             return false;
         };
-        // The payload is covered by the signature, so it needs no checks of its own
-        // beyond the expiry.
+        // The payload is covered by the signature, so beyond checking for a
+        // non-empty nonce it only needs expiry verification.
         self.mac(payload.as_bytes())
             .verify_slice(&signature)
             .is_ok()
@@ -509,7 +512,7 @@ mod tests {
         let token = record.sign_token(1_000, "aa");
         assert!(record.token_is_valid(&token, 999));
         assert!(!record.token_is_valid(&token, 1_000));
-        assert!(!record.token_is_valid(&record.sign_token(1_000, ""), 1_000));
+        assert!(!record.token_is_valid(&record.sign_token(1_000, ""), 999));
     }
 
     #[test]
